@@ -41,6 +41,7 @@ from obol.core.workspace import ObolWorkspace
 from obol.gui.components import (
     DCCAssetBrowserWidget,
     DialogFooter,
+    remember_dialog_fields,
     repolish,
     cached_importable_assets,
     run_with_busy_state,
@@ -219,6 +220,7 @@ class FilmCraftImportDialog(QDialog):
         self.search_edit.textChanged.connect(self._populate_asset_tree)
         self._reload_target_fcproj_choices()
         self._populate_asset_tree()
+        remember_dialog_fields(self, "filmcraft_import", {})
 
     def _refresh_bridge_pill(self) -> None:
         if self.bridge.is_live_bridge_listening():
@@ -749,6 +751,7 @@ class FilmCraftExportPublishDialog(QDialog):
             if idx >= 0:
                 self.project_combo.setCurrentIndex(idx)
         self._reload_components(preselect_comp=default_component)
+        remember_dialog_fields(self, "filmcraft_export", {"method": self.method_combo})
 
     def _refresh_bridge_pill(self) -> None:
         if self.bridge.is_live_bridge_listening():

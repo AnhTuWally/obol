@@ -335,16 +335,32 @@ class TestGuiUxAuditFixes(unittest.TestCase):
         win = ObolMainWindow(hub=self.hub, initial_project="fd_proj")
         try:
             comp = win.active_component_path
-            # Toolbar Ingest… / Publish… still open dialogs even with Fast Drop ON
-            with patch("obol.gui.app.SmartIngestDialog") as mock_ing_dlg:
+            # Toolbar Ingest… / Publish… pick files first, then still open dialogs even with Fast Drop ON
+            picked = self.root / "picked_take.wav"
+            picked.write_bytes(b"WAV")
+            pick_ret = ([str(picked)], "")
+            with patch("obol.gui.app.QFileDialog.getOpenFileNames", return_value=pick_ret), patch(
+                "obol.gui.app.SmartIngestDialog"
+            ) as mock_ing_dlg:
                 mock_ing_dlg.return_value.exec.return_value = SmartIngestDialog.DialogCode.Rejected
                 win._action_ingest_repo_file()
                 mock_ing_dlg.assert_called_once()
+                self.assertEqual(mock_ing_dlg.call_args.kwargs["source_files"], [picked])
 
-            with patch("obol.gui.app.PublishDeliverableDialog") as mock_pub_dlg:
+            with patch("obol.gui.app.QFileDialog.getOpenFileNames", return_value=pick_ret), patch(
+                "obol.gui.app.PublishDeliverableDialog"
+            ) as mock_pub_dlg:
                 mock_pub_dlg.return_value.exec.return_value = PublishDeliverableDialog.DialogCode.Rejected
                 win._action_publish_deliverable()
                 mock_pub_dlg.assert_called_once()
+                self.assertEqual(mock_pub_dlg.call_args.kwargs["initial_files"], [picked])
+
+            # Cancelling the picker opens nothing
+            with patch("obol.gui.app.QFileDialog.getOpenFileNames", return_value=([], "")), patch(
+                "obol.gui.app.PublishDeliverableDialog"
+            ) as mock_pub_dlg2:
+                win._action_publish_deliverable()
+                mock_pub_dlg2.assert_not_called()
 
             # Drag-and-drop still fast-ingests when Fast Drop ON
             wav = self.root / "fast_drop_hit.wav"

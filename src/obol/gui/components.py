@@ -13,6 +13,7 @@ from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QHBoxLayout,
@@ -348,6 +349,88 @@ def cached_importable_assets(owner: Any, workspace: Any, project_root: Path, cur
     if key not in cache:
         cache[key] = list(workspace.list_importable_assets(project_root, current_component=current_component))
     return cache[key]
+
+
+class _NoWheelUnlessFocused(QObject):
+    """Event filter: a combo/spin box only reacts to the mouse wheel once it has keyboard focus.
+
+    Stops values from changing by accident while scrolling the window past them.
+    """
+
+    def eventFilter(self, obj: QObject, event: Any) -> bool:  # noqa: N802 (Qt override)
+        from PySide6.QtCore import QEvent
+
+        if event.type() == QEvent.Type.Wheel and isinstance(obj, QWidget) and not obj.hasFocus():
+            event.ignore()
+            return True
+        return False
+
+
+_NO_WHEEL_FILTER: Optional[_NoWheelUnlessFocused] = None
+
+
+def install_no_wheel_guard(*widgets: QWidget) -> None:
+    """Ignores wheel events on the given widgets unless they have focus (see `_NoWheelUnlessFocused`)."""
+    global _NO_WHEEL_FILTER
+    if _NO_WHEEL_FILTER is None:
+        _NO_WHEEL_FILTER = _NoWheelUnlessFocused()
+    for w in widgets:
+        if w is None:
+            continue
+        w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        w.installEventFilter(_NO_WHEEL_FILTER)
+
+
+def remember_dialog_fields(dialog: QWidget, key: str, fields: dict[str, QWidget], *, size: bool = True) -> None:
+    """Restores the last-used values of `fields` (and the dialog size) and saves them when the dialog is accepted.
+
+    Supports QComboBox (by item text), QCheckBox, QLineEdit. Values that no longer exist (e.g. a deleted
+    template) are skipped. No-op in offscreen/tests so automated runs never read or write the user profile.
+    """
+    app = QApplication.instance()
+    if app is None or app.platformName() == "offscreen":
+        return
+    from PySide6.QtCore import QSettings
+
+    settings = QSettings("Obol", "ObolDesktop")
+    prefix = f"dialogs/{key}/"
+
+    def _as_bool(v: Any) -> bool:
+        return v is True or str(v).lower() in ("1", "true", "yes")
+
+    for name, w in fields.items():
+        val = settings.value(prefix + name)
+        if val is None or w is None:
+            continue
+        if isinstance(w, QComboBox):
+            idx = w.findText(str(val))
+            if idx >= 0:
+                w.setCurrentIndex(idx)
+        elif isinstance(w, QCheckBox):
+            w.setChecked(_as_bool(val))
+        elif isinstance(w, QLineEdit):
+            w.setText(str(val))
+    if size:
+        geom = settings.value(prefix + "__geometry")
+        if geom is not None:
+            dialog.restoreGeometry(geom)  # type: ignore[arg-type]
+
+    def _save() -> None:
+        for name, w in fields.items():
+            if w is None or not _qt_is_valid(w):
+                continue
+            if isinstance(w, QComboBox):
+                settings.setValue(prefix + name, w.currentText())
+            elif isinstance(w, QCheckBox):
+                settings.setValue(prefix + name, bool(w.isChecked()))
+            elif isinstance(w, QLineEdit):
+                settings.setValue(prefix + name, w.text())
+        if size:
+            settings.setValue(prefix + "__geometry", dialog.saveGeometry())
+
+    accepted = getattr(dialog, "accepted", None)
+    if accepted is not None:
+        accepted.connect(_save)
 
 
 def attach_search_icon(line_edit: QLineEdit) -> QAction:

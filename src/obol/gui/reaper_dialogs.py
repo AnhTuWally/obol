@@ -43,6 +43,7 @@ from obol.gui.components import (
     DCCAssetBrowserWidget,
     DialogFooter,
     confirm_destructive_action,
+    remember_dialog_fields,
     repolish,
     cached_importable_assets,
     run_with_busy_state,
@@ -148,6 +149,7 @@ class ReaperOpenDialog(QDialog):
             if idx >= 0:
                 self.project_combo.setCurrentIndex(idx)
         self._reload_components(preselect_comp=(ctx.component_path if ctx else ""), preselect_ver=(ctx.working_version if ctx else None))
+        remember_dialog_fields(self, "reaper_open", {"new_tab": self.new_tab_chk})
 
     def _update_bridge_pill(self) -> None:
         st = self.bridge.get_state()
@@ -418,6 +420,7 @@ class ReaperImportDialog(QDialog):
             self.tabs.setCurrentIndex(initial_tab)
         if initial_tab == 1:
             self.scan_session_updates(silent_if_offline=True)
+        remember_dialog_fields(self, "reaper_import", {"insert_mode": self.insert_mode_combo, "update_mode": self.update_mode_combo, "midi_mode": self.midi_mode_combo, "match_length": self.match_length_chk, "show_external": self.show_external_chk})
 
     def _refresh_bridge_pill(self) -> None:
         st = self.bridge.get_state()
@@ -1067,6 +1070,7 @@ class ReaperExportPublishDialog(QDialog):
             if idx >= 0:
                 self.project_combo.setCurrentIndex(idx)
         self._reload_components(preselect_comp=(self._ctx.component_path if self._ctx else default_component))
+        remember_dialog_fields(self, "reaper_export", {"method": self.method_combo, "render_source": self.render_source_combo, "render_bounds": self.render_bounds_combo, "preset": self.preset_combo, "save_before": self.save_before_chk, "collect_before": self.collect_before_chk, "vup_after": self.vup_after_chk})
 
     def _current_target(self) -> tuple[Optional[Path], str, int]:
         if self._ctx:

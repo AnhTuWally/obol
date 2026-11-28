@@ -97,6 +97,42 @@ def set_drag_active(widget: QWidget, active: bool) -> None:
     widget.update()
 
 
+_IGNORED_DROP_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
+
+
+def expand_dropped_paths(paths: list[Path], max_files: int = 2000) -> list[Path]:
+    """Turns dropped files/folders into a flat, sorted list of files (folders are walked recursively).
+
+    Hidden files and OS clutter (Thumbs.db, .DS_Store) are skipped. Order: dropped order, then
+    alphabetical within each folder. Stops after `max_files` to keep a stray drive drop harmless.
+    """
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for p in paths:
+        if p.is_file():
+            candidates = [p]
+        elif p.is_dir():
+            candidates = sorted(
+                (
+                    f
+                    for f in p.rglob("*")
+                    if f.is_file()
+                    and f.name.lower() not in _IGNORED_DROP_NAMES
+                    and not any(part.startswith(".") for part in f.relative_to(p).parts)
+                ),
+                key=lambda f: str(f).lower(),
+            )
+        else:
+            continue
+        for f in candidates:
+            if f not in seen:
+                seen.add(f)
+                out.append(f)
+                if len(out) >= max_files:
+                    return out
+    return out
+
+
 class DropListWidget(QListWidget):
     """QListWidget accepting external OS file/folder drops and emitting filesDropped(paths, target_item)."""
 

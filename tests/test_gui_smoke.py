@@ -352,7 +352,12 @@ class TestGuiAndCliSmoke(unittest.TestCase):
 
         # Bound software change updates component_tree immediately
         sw_idx = win.insp_software_combo.findData("blender")
-        win.insp_software_combo.setCurrentIndex(sw_idx)
+        from unittest import mock
+        from PySide6.QtWidgets import QMessageBox
+
+        with mock.patch("obol.gui.app.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes) as confirm:
+            win.insp_software_combo.setCurrentIndex(sw_idx)
+        confirm.assert_called_once()  # component has versions -> app change is confirmed first
         curr_comp_item = win.component_tree.currentItem()
         self.assertIsNotNone(curr_comp_item)
         self.assertEqual(curr_comp_item.text(1), "blender")

@@ -246,19 +246,19 @@ QPushButton#DangerButton:focus {{
     border: 1px solid {ERROR};
     outline: none;
 }}
-QPushButton#SubtleToolButton {{
+QPushButton#SubtleToolButton, QToolButton#SubtleToolButton {{
     background-color: {BG_SUBTLE};
     color: {TEXT_SECONDARY};
     border: 1px solid {BORDER_CONTROL};
     border-radius: 5px;
     padding: 4px 10px;
 }}
-QPushButton#SubtleToolButton:hover {{
+QPushButton#SubtleToolButton:hover, QToolButton#SubtleToolButton:hover {{
     background-color: #252530;
     border-color: {BORDER_HOVER};
     color: #ffffff;
 }}
-QPushButton#SubtleToolButton:focus {{
+QPushButton#SubtleToolButton:focus, QToolButton#SubtleToolButton:focus {{
     border: 1px solid {BORDER_FOCUS};
     outline: none;
 }}

@@ -107,6 +107,8 @@ class ComponentTreeWidget(DropTreeWidget):
     """QTreeWidget supporting same-parent sibling drag-and-drop and keyboard/menu re-ordering."""
 
     orderChanged = Signal(list)
+    # Emitted when a drag can't be accepted: "files" (external files dropped here) or "filtered"
+    dropRejected = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -245,6 +247,10 @@ class ComponentTreeWidget(DropTreeWidget):
             self._dragged_item = self._dragged_item or self.currentItem()
             event.acceptProposedAction()
             return
+        if event.source() is self and self._filter_active:
+            self.dropRejected.emit("filtered")
+        elif event.mimeData() is not None and event.mimeData().hasUrls():
+            self.dropRejected.emit("files")
         event.ignore()
 
     def dragMoveEvent(self, event: QDragMoveEvent) -> None:

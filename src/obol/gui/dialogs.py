@@ -58,6 +58,7 @@ from obol.gui.components import (
     busy_cursor,
     confirm_destructive_action,
     open_folder_in_os,
+    remember_dialog_fields,
     run_with_busy_state,
     show_inline_validation,
 )
@@ -264,6 +265,7 @@ class SmartIngestDialog(QDialog):
         if not self.is_batch:
             self.name_edit.setFocus()
             self.name_edit.selectAll()
+        remember_dialog_fields(self, "smart_ingest", {})
 
     def _apply_copied_metadata(self) -> None:
         if not self._copied_metadata:
@@ -908,6 +910,7 @@ class AddComponentDialog(QDialog):
         self._on_template_changed(self.task_tpl_combo.currentText())
         self.path_edit.setFocus()
         self.path_edit.setCursorPosition(len(self.path_edit.text()))
+        remember_dialog_fields(self, "add_component", {"template": self.task_tpl_combo, "seed": self.seed_chk})
 
     def _on_software_user_selected(self, _idx: int) -> None:
         self._software_touched = True
@@ -3205,6 +3208,81 @@ class TemplateManagerDialog(QDialog):
         open_folder_in_os(self.tm.templates_root)
 
 
+class NewSlotDialog(QDialog):
+    """Small validated form for creating an empty repo asset or published deliverable.
+
+    Shows the folder that will be created (names are slugified: lowercase, a-z 0-9 _ -) and blocks
+    empty or already-existing names inline instead of failing later.
+    """
+
+    def __init__(
+        self,
+        parent: Optional[QWidget],
+        *,
+        title: str,
+        prompt: str,
+        root_label: str,
+        existing: Optional[list[str]] = None,
+        placeholder: str = "",
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumWidth(440)
+        self._root_label = root_label.rstrip("/")
+        self._existing = {e.lower() for e in (existing or [])}
+        layout = QVBoxLayout(self)
+        lbl = QLabel(prompt)
+        lbl.setWordWrap(True)
+        layout.addWidget(lbl)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText(placeholder)
+        layout.addWidget(self.name_edit)
+        self.preview_label = QLabel("")
+        self.preview_label.setObjectName("MutedText")
+        layout.addWidget(self.preview_label)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        self.create_btn = QPushButton("Create")
+        self.create_btn.setObjectName("PrimaryButton")
+        self.create_btn.setDefault(True)
+        self.create_btn.clicked.connect(self._validate_and_accept)
+        layout.addWidget(DialogFooter(self, cancel_button=cancel_btn, primary_button=self.create_btn))
+        self.name_edit.textChanged.connect(self._update_preview)
+        self._update_preview()
+        self.name_edit.setFocus()
+
+    @staticmethod
+    def _slug(text: str) -> str:
+        if not text.strip():
+            return ""
+        return ObolWorkspace.normalize_deliverable_name(text)
+
+    def normalized_name(self) -> str:
+        return self._slug(self.name_edit.text())
+
+    def _update_preview(self) -> None:
+        slug = self.normalized_name()
+        if not slug:
+            self.preview_label.setText(f"Creates: {self._root_label}/<name>/")
+            self.create_btn.setEnabled(False)
+            return
+        exists = slug.lower() in self._existing
+        self.preview_label.setText(
+            f"Creates: {self._root_label}/{slug}/" + ("   — already exists" if exists else "")
+        )
+        self.create_btn.setEnabled(not exists)
+
+    def _validate_and_accept(self) -> None:
+        slug = self.normalized_name()
+        if not slug:
+            show_inline_validation(self, "Enter a name.")
+            return
+        if slug.lower() in self._existing:
+            show_inline_validation(self, f"'{slug}' already exists.")
+            return
+        self.accept()
+
+
 class IngestWorkingDialog(QDialog):
     """Dialog for ingesting external working file(s) or folder bundles into working/vNNN/."""
 
@@ -3258,6 +3336,7 @@ class IngestWorkingDialog(QDialog):
         ok_btn.setDefault(True)
         ok_btn.clicked.connect(self.accept)
         layout.addWidget(DialogFooter(self, cancel_button=cancel_btn, primary_button=ok_btn))
+        remember_dialog_fields(self, "ingest_working", {"copy_mode": self.copy_mode_combo, "rename": self.rename_chk})
 
     def get_values(self) -> dict[str, object]:
         tags = [t.strip() for t in self.tags_edit.text().split(",") if t.strip()]
@@ -3394,6 +3473,7 @@ class PublishDeliverableDialog(QDialog):
         if line_edit is not None:
             line_edit.setFocus()
             line_edit.selectAll()
+        remember_dialog_fields(self, "publish", {"keep_names": self.keep_names_chk})
 
     def _normalized_deliverable(self) -> str:
         return ObolWorkspace.normalize_deliverable_name(self.deliverable_combo.currentText())

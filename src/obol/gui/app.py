@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QToolButton,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -47,6 +48,7 @@ from obol.core.storage import (
     Reconciler,
     discover_project_components,
     load_component_snapshot,
+    read_component_history,
     order_tree_paths,
     save_component_snapshot,
 )
@@ -68,6 +70,7 @@ from obol.gui.components import (
     open_folder_in_os,
     repolish,
     busy_cursor,
+    install_no_wheel_guard,
     run_with_busy_state,
 )
 from obol.gui.dialogs import (
@@ -75,6 +78,7 @@ from obol.gui.dialogs import (
     CreditsReportDialog,
     IngestWorkingDialog,
     NewProjectWizardDialog,
+    NewSlotDialog,
     ProjectAndVaultManagerDialog,
     PublishDeliverableDialog,
     SaveSeedTemplateDialog,
@@ -82,7 +86,7 @@ from obol.gui.dialogs import (
     SoftwareSettingsDialog,
     TemplateManagerDialog,
 )
-from obol.gui.drop_widgets import DropTreeWidget, install_tab_hover_switch
+from obol.gui.drop_widgets import DropTreeWidget, expand_dropped_paths, install_tab_hover_switch
 from obol.gui.filmcraft_dialogs import FilmCraftExportPublishDialog, FilmCraftImportDialog
 from obol.gui.icons import APP_ICON_SENTINEL, get_icon, resolve_component_icon
 from obol.gui.integrations_dialog import IntegrationsManagerDialog
@@ -248,15 +252,23 @@ class ObolMainWindow(QMainWindow):
         completer.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
         self.project_combo.setCompleter(completer)
         self.project_combo.textActivated.connect(self._on_project_combo_changed)
+        install_no_wheel_guard(self.project_combo)
         self.project_combo.lineEdit().editingFinished.connect(self._restore_project_text)
         top_layout.addWidget(self.project_combo)
 
-        new_proj_top_btn = QPushButton("New Project")
+        new_proj_top_btn = QToolButton()
+        new_proj_top_btn.setText("New Project")
         new_proj_top_btn.setObjectName("SubtleToolButton")
-        new_proj_top_btn.setIcon(get_icon("plus", "#d4d4d8"))
+        new_proj_top_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        new_proj_top_btn.setIcon(get_icon("plus", TEXT_SECONDARY))
         new_proj_top_btn.setIconSize(QSize(14, 14))
-        new_proj_top_btn.setToolTip("Create a new Obol project (Ctrl+N)")
+        new_proj_top_btn.setToolTip("Create a new Obol project (Ctrl+N) — use the arrow to open an existing project folder")
+        new_proj_top_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
         new_proj_top_btn.clicked.connect(self.open_new_project_wizard)
+        new_proj_menu = QMenu(new_proj_top_btn)
+        new_proj_menu.addAction("New Project…", self.open_new_project_wizard)
+        new_proj_menu.addAction("Open Existing Project Folder…", self._register_existing_project_shortcut)
+        new_proj_top_btn.setMenu(new_proj_menu)
         top_layout.addWidget(new_proj_top_btn)
 
         self.projects_mgr_btn = QPushButton("Projects")
@@ -287,7 +299,7 @@ class ObolMainWindow(QMainWindow):
         self.cred_btn.clicked.connect(self.open_credits_dialog)
         top_layout.addWidget(self.cred_btn)
 
-        self.refresh_btn = QPushButton("Sync")
+        self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.setObjectName("GhostButton")
         self.refresh_btn.setIcon(get_icon("refresh", TEXT_MUTED, ICON_SM))
         self.refresh_btn.setIconSize(QSize(ICON_SM, ICON_SM))
@@ -308,8 +320,6 @@ class ObolMainWindow(QMainWindow):
         self.auto_save_meta_action.toggled.connect(self._toggle_auto_save_metadata)
         settings_menu.addSeparator()
 
-        act_pv = settings_menu.addAction("Projects && Vault Manager…")
-        act_pv.triggered.connect(self.open_projects_and_vault_dialog)
         act_tpl = settings_menu.addAction("3-Tier Templates…")
         act_tpl.triggered.connect(lambda: self.open_template_manager_dialog(initial_tab=0))
         act_seeds = settings_menu.addAction("Software Seed Templates…")
@@ -397,6 +407,9 @@ class ObolMainWindow(QMainWindow):
         self.component_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.component_tree.customContextMenuRequested.connect(self._ctx_component_tree)
         self.component_tree.currentItemChanged.connect(self._on_component_tree_selected)
+        self.component_tree.itemExpanded.connect(self._on_component_group_toggled)
+        self.component_tree.dropRejected.connect(self._on_component_tree_drop_rejected)
+        self.component_tree.itemCollapsed.connect(self._on_component_group_toggled)
         self.component_tree.orderChanged.connect(self._on_component_order_changed)
         p1_layout.addWidget(self.component_tree, 1)
 
@@ -439,6 +452,7 @@ class ObolMainWindow(QMainWindow):
         self.insp_software_combo.setMinimumWidth(145)
         self.insp_software_combo.setToolTip("Software bound to this component")
         self.insp_software_combo.currentIndexChanged.connect(self._on_component_software_changed)
+        install_no_wheel_guard(self.insp_software_combo)
         comp_hdr_layout.addWidget(self.insp_software_combo)
 
         self.sw_exe_hint_label = QLabel("")
@@ -609,6 +623,7 @@ class ObolMainWindow(QMainWindow):
         )
         self.repo_asset_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.repo_asset_tree.customContextMenuRequested.connect(self._ctx_repo_asset_tree)
+        self.repo_asset_tree.itemDoubleClicked.connect(self._on_repo_asset_double_clicked)
         self.repo_asset_tree.currentItemChanged.connect(self._on_repo_asset_selected)
         self.repo_asset_tree.itemSelectionChanged.connect(self._update_copy_paste_buttons)
         self.repo_asset_tree.filesDropped.connect(self._handle_repo_tree_drop)
@@ -708,6 +723,7 @@ class ObolMainWindow(QMainWindow):
         )
         self.published_deliverable_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.published_deliverable_tree.customContextMenuRequested.connect(self._ctx_published_deliverable_tree)
+        self.published_deliverable_tree.itemDoubleClicked.connect(self._on_published_deliverable_double_clicked)
         self.published_deliverable_tree.currentItemChanged.connect(self._on_published_deliverable_selected)
         self.published_deliverable_tree.filesDropped.connect(self._handle_published_deliverable_drop)
         pl_layout.addWidget(self.published_deliverable_tree, 1)
@@ -721,18 +737,24 @@ class ObolMainWindow(QMainWindow):
         self.pub_ver_header.setObjectName("SectionHeader")
         self.pub_ver_header.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
-        manual_export_btn = QPushButton("Manual Export")
-        manual_export_btn.setObjectName("SubtleToolButton")
-        manual_export_btn.setToolTip("Render into a staging folder manually when not using live DCC Export")
-        manual_menu = QMenu(manual_export_btn)
-        act_exp_dir = manual_menu.addAction("1. Prepare & Open Export Folder…")
-        act_exp_dir.triggered.connect(self._action_open_publish_export_folder)
-        act_sync_pub = manual_menu.addAction("2. Sync Rendered Exports")
-        act_sync_pub.triggered.connect(self._action_sync_published_folder)
-        manual_export_btn.setMenu(manual_menu)
+        # Manual export is a two-step flow; show both steps instead of hiding them in a dropdown
+        self.manual_export_prepare_btn = QPushButton("① Export Folder")
+        self.manual_export_prepare_btn.setObjectName("SubtleToolButton")
+        self.manual_export_prepare_btn.setToolTip(
+            "Manual export, step 1: create the next published/<deliverable>/vNNN/ folder and open it.\n"
+            "Render or copy your exports into it from any app."
+        )
+        self.manual_export_prepare_btn.clicked.connect(self._action_open_publish_export_folder)
+        self.manual_export_sync_btn = QPushButton("② Register Exports")
+        self.manual_export_sync_btn.setObjectName("SubtleToolButton")
+        self.manual_export_sync_btn.setToolTip(
+            "Manual export, step 2: register the files you rendered into the export folder as a release"
+        )
+        self.manual_export_sync_btn.clicked.connect(self._action_sync_published_folder)
 
         pr_top.addWidget(self.pub_ver_header, 1)
-        pr_top.addWidget(manual_export_btn)
+        pr_top.addWidget(self.manual_export_prepare_btn)
+        pr_top.addWidget(self.manual_export_sync_btn)
         pr_layout.addLayout(pr_top)
 
         self.published_version_tree = DropTreeWidget()
@@ -789,6 +811,7 @@ class ObolMainWindow(QMainWindow):
         self.dcc_mode_combo.setToolTip("Choose how media is sent into the selected DCC")
         self.dcc_mode_combo.currentIndexChanged.connect(self._on_dcc_mode_combo_changed)
         dcc_bar_layout.addWidget(self.dcc_mode_combo, 2)
+        install_no_wheel_guard(self.dcc_target_combo, self.dcc_mode_combo)
 
         self.dcc_send_btn = QPushButton("Send Media")
         self.dcc_send_btn.setIcon(get_icon("send", TEXT_SECONDARY, ICON_SM))
@@ -906,7 +929,7 @@ class ObolMainWindow(QMainWindow):
         self.reaper_update_media_btn.setToolTip(
             "Scan the open REAPER session (or active .rpp) for newer Obol MIDI & media versions"
         )
-        self.reaper_update_media_btn.clicked.connect(self._action_open_reaper_update_dialog)
+        self.reaper_update_media_btn.clicked.connect(lambda: self._action_open_reaper_update_dialog(initial_tab=1))
         row_reaper.addWidget(self.reaper_update_media_btn, 1)
         wa_layout.addLayout(row_reaper)
 
@@ -1043,6 +1066,20 @@ class ObolMainWindow(QMainWindow):
         self.save_meta_btn = QPushButton("Save Metadata (Ctrl+S)")
         self.save_meta_btn.clicked.connect(lambda: self._save_inspector_metadata(silent_refresh=False))
         p3_layout.addWidget(self.save_meta_btn)
+
+        # Component history (from the ledger) — collapsed by default, loaded on demand
+        self.history_toggle_btn = QPushButton("History ▸")
+        self.history_toggle_btn.setObjectName("GhostButton")
+        self.history_toggle_btn.setCheckable(True)
+        self.history_toggle_btn.setToolTip("Recent changes to this component (versions, ingests, publishes, deletes)")
+        self.history_toggle_btn.toggled.connect(self._on_history_toggled)
+        p3_layout.addWidget(self.history_toggle_btn)
+        self.history_list = QListWidget()
+        self.history_list.setObjectName("HistoryList")
+        self.history_list.setMaximumHeight(170)
+        self.history_list.setWordWrap(True)
+        self.history_list.hide()
+        p3_layout.addWidget(self.history_list)
 
         p3_layout.addStretch(1)
 
@@ -1364,10 +1401,32 @@ class ObolMainWindow(QMainWindow):
         target.setFocus()
         target.selectAll()
 
+    @staticmethod
+    def _ui_settings() -> Optional[QSettings]:
+        """Per-user UI state store; None in offscreen/tests so runs never touch the real user profile."""
+        if QApplication.platformName() == "offscreen":
+            return None
+        return QSettings("Obol", "ObolDesktop")
+
+    def _remember_ui_value(self, key: str, value: Any) -> None:
+        st = self._ui_settings()
+        if st is not None:
+            st.setValue(key, value)
+
+    def _recall_ui_value(self, key: str, default: Any = None) -> Any:
+        st = self._ui_settings()
+        return st.value(key, default) if st is not None else default
+
     def _restore_window_geometry(self) -> None:
         if QApplication.platformName() == "offscreen":
             return
         settings = QSettings("Obol", "ObolDesktop")
+        tab_idx = settings.value("last_triad_tab")
+        try:
+            if tab_idx is not None and 0 <= int(tab_idx) < self.triad_tabs.count():  # type: ignore[arg-type]
+                self.triad_tabs.setCurrentIndex(int(tab_idx))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            pass
         geom = settings.value("window_geometry")
         if geom is not None:
             self.restoreGeometry(geom)  # type: ignore[arg-type]
@@ -1842,6 +1901,11 @@ class ObolMainWindow(QMainWindow):
                 parent_key = g_path
             children_by_parent.setdefault(parent_key, set()).add(comp)
 
+        if not self.active_component_path and self.active_project_name:
+            remembered = str(self._recall_ui_value(f"last_component/{self.active_project_name}", "") or "")
+            if remembered in snapshots:
+                self.active_component_path = remembered
+
         first_item: Optional[QTreeWidgetItem] = None
 
         def _populate_level(parent_widget: QTreeWidget | QTreeWidgetItem, parent_key: str) -> None:
@@ -1890,7 +1954,10 @@ class ObolMainWindow(QMainWindow):
 
         _populate_level(self.component_tree, "")
 
+        self.component_tree.blockSignals(True)
         self.component_tree.expandAll()
+        self.component_tree.blockSignals(False)
+        self._apply_collapsed_groups()
         if self.comp_filter_edit.text().strip():
             self._filter_component_tree(self.comp_filter_edit.text())
 
@@ -1898,6 +1965,112 @@ class ObolMainWindow(QMainWindow):
             self.component_tree.setCurrentItem(first_item)
         else:
             self._clear_component_triad()
+
+    def _on_component_tree_drop_rejected(self, reason: str) -> None:
+        if reason == "filtered":
+            self.show_status_message("⚠ Clear the component filter to reorder components", level="warning")
+        else:
+            self.show_status_message(
+                "⚠ Drop files on the Working, Repo Assets or Published list — the component tree only reorders",
+                level="warning",
+            )
+
+    def _collapsed_groups_key(self) -> str:
+        return f"collapsed_groups/{self.active_project_name}"
+
+    def _apply_collapsed_groups(self) -> None:
+        raw = self._recall_ui_value(self._collapsed_groups_key(), [])
+        collapsed = {str(x) for x in (raw if isinstance(raw, list) else [raw] if raw else [])}
+        if not collapsed:
+            return
+        self.component_tree.blockSignals(True)
+
+        def _walk(item: QTreeWidgetItem) -> None:
+            if item.data(0, KIND_ROLE) == "group" and str(item.data(0, PATH_ROLE) or "") in collapsed:
+                item.setExpanded(False)
+            for i in range(item.childCount()):
+                _walk(item.child(i))
+
+        for i in range(self.component_tree.topLevelItemCount()):
+            _walk(self.component_tree.topLevelItem(i))
+        self.component_tree.blockSignals(False)
+
+    def _on_component_group_toggled(self, item: QTreeWidgetItem) -> None:
+        if item.data(0, KIND_ROLE) != "group" or not self.active_project_name:
+            return
+        raw = self._recall_ui_value(self._collapsed_groups_key(), [])
+        collapsed = {str(x) for x in (raw if isinstance(raw, list) else [raw] if raw else [])}
+        path = str(item.data(0, PATH_ROLE) or "")
+        if item.isExpanded():
+            collapsed.discard(path)
+        else:
+            collapsed.add(path)
+        self._remember_ui_value(self._collapsed_groups_key(), sorted(collapsed))
+
+    _HISTORY_LABELS = {
+        "COMPONENT_CREATED": "Component created",
+        "COMPONENT_APPEARANCE_UPDATED": "Icon/color changed",
+        "WORKING_VERSIONED": "Working {version_label}",
+        "WORKING_INGESTED": "Ingested working {version_label}",
+        "WORKING_DISCOVERED": "Found working {version_label} on disk",
+        "WORKING_METADATA_UPDATED": "Edited working {version_label} metadata",
+        "WORKING_VERSION_DELETED": "Deleted working {version_label}",
+        "REPO_ASSET_CREATED": "New repo asset {asset_path}",
+        "REPO_INGESTED": "Ingested {asset_path} {version_label}",
+        "REPO_METADATA_UPDATED": "Edited {asset_path} metadata",
+        "REPO_VERSION_DELETED": "Deleted {asset_path} {version_label}",
+        "REPO_ASSET_DELETED": "Deleted repo asset {asset_path}",
+        "DELIVERABLE_CREATED": "New deliverable {deliverable_path}",
+        "FILE_PUBLISHED": "Published {deliverable_path} {version_label}",
+        "PUBLISHED_METADATA_UPDATED": "Edited {deliverable_path} {version_label} metadata",
+        "PUBLISHED_VERSION_DELETED": "Deleted {deliverable_path} {version_label}",
+        "DELIVERABLE_DELETED": "Deleted deliverable {deliverable_path}",
+        "RESOLVE_LINK_UPDATED": "Resolve project link changed",
+    }
+
+    @classmethod
+    def _describe_history_event(cls, event: str, payload: dict[str, Any]) -> str:
+        fields = dict(payload)
+        if "version_label" not in fields:
+            ver = fields.get("version")
+            fields["version_label"] = f"v{int(ver):03d}" if isinstance(ver, (int, float, str)) and str(ver).isdigit() else ""
+        for key in ("asset_path", "deliverable_path"):
+            fields.setdefault(key, "")
+        template = cls._HISTORY_LABELS.get(event, event.replace("_", " ").capitalize())
+        try:
+            text = template.format(**fields)
+        except (KeyError, ValueError, IndexError):
+            text = template
+        comment = str(payload.get("comment") or "").strip()
+        if comment:
+            text += f" — {comment[:60]}"
+        return " ".join(text.split())
+
+    def _on_history_toggled(self, checked: bool) -> None:
+        self.history_toggle_btn.setText("History ▾" if checked else "History ▸")
+        self.history_list.setVisible(checked)
+        if checked:
+            self._refresh_history_list()
+
+    def _refresh_history_list(self) -> None:
+        if not hasattr(self, "history_list") or not self.history_toggle_btn.isChecked():
+            return
+        self.history_list.clear()
+        if not self.active_project_root or not self.active_component_path:
+            return
+        try:
+            events = read_component_history(self.active_project_root, self.active_component_path, limit=40)
+        except OSError as exc:
+            self.history_list.addItem(f"Could not read history: {exc}")
+            return
+        if not events:
+            self.history_list.addItem("No recorded history yet")
+            return
+        for evt in events:
+            when = evt.ts.replace("T", " ")[:16]
+            item = QListWidgetItem(f"{when}  {self._describe_history_event(evt.event, evt.payload)}")
+            item.setToolTip(f"{evt.event}\n{json.dumps(evt.payload, indent=1)[:800]}")
+            self.history_list.addItem(item)
 
     def _component_sample_file(self, comp_path: str, snap: ComponentSnapshot) -> Optional[Path]:
         if not self.active_project_root or not snap.working_versions:
@@ -2177,13 +2350,27 @@ class ObolMainWindow(QMainWindow):
         self._selected_repo_category = ""
         self._selected_deliv_category = ""
         self.workspace_stack.setCurrentIndex(0)
+        if str(comp_path) != self.active_component_path:
+            # A filter typed for the previous component would show a confusing "No matches" here
+            for edit in (self.working_filter_edit, self.repo_filter_edit, self.pub_filter_edit):
+                if edit.text():
+                    edit.blockSignals(True)
+                    edit.clear()
+                    edit.blockSignals(False)
         self.active_component_path = str(comp_path)
+        if self.active_project_name:
+            self._remember_ui_value(f"last_component/{self.active_project_name}", self.active_component_path)
         full_path = self.active_project_root / self.active_component_path
         self.comp_breadcrumb_btn.setText(self.active_component_path.replace("/", " / "))
         self.comp_breadcrumb_btn.setToolTip(f"{full_path}\nClick to open in OS Explorer")
         self._refresh_component_triad()
 
     def _refresh_component_triad(self) -> None:
+        self._refresh_component_triad_impl()
+        self._update_version_up_label()
+        self._refresh_history_list()
+
+    def _refresh_component_triad_impl(self) -> None:
         if not self.active_project_root or not self.active_component_path:
             return
         snap = load_component_snapshot(self.active_project_root, self.active_component_path)
@@ -2210,7 +2397,7 @@ class ObolMainWindow(QMainWindow):
             )
         else:
             self.working_vup_btn.setText("Version Up")
-            self.working_vup_btn.setToolTip("Create next working/vNNN/ immediately (Ctrl+U)")
+            self.working_vup_btn.setToolTip("Create next working/vNNN/ from the selected version (Ctrl+U)")
             self.working_list.set_empty_placeholder(
                 "No working versions yet",
                 "Click 'Version Up' or drop project files/folders here",
@@ -2345,6 +2532,7 @@ class ObolMainWindow(QMainWindow):
             self.triad_tabs.setCurrentIndex(self._last_triad_tab_idx)
             self.triad_tabs.blockSignals(False)
             return
+        self._remember_ui_value("last_triad_tab", idx)
         self._last_triad_tab_idx = idx
         self._sync_inspector_to_active_tab()
 
@@ -2415,7 +2603,20 @@ class ObolMainWindow(QMainWindow):
             self.working_list.setCurrentItem(prev)
             self.working_list.blockSignals(False)
             return
+        self._update_version_up_label()
         self._sync_inspector_to_active_tab()
+
+    def _update_version_up_label(self) -> None:
+        """'Version Up' branches from the selected version — say so when that isn't the latest."""
+        snap = self.active_snapshot
+        if snap is None or snap.software == "resolve":
+            return
+        sel = self._selected_working_version()
+        latest = max((w.version for w in snap.working_versions), default=0)
+        if sel is not None and latest and sel != latest:
+            self.working_vup_btn.setText(f"Version Up from v{sel:03d}")
+        else:
+            self.working_vup_btn.setText("Version Up")
 
     def _on_published_deliverable_selected(
         self, current: Optional[QTreeWidgetItem], prev: Optional[QTreeWidgetItem]
@@ -2923,8 +3124,25 @@ class ObolMainWindow(QMainWindow):
         if not self.active_project_root or not self.active_snapshot:
             return
         sw_key = str(self.insp_software_combo.currentData() or self.insp_software_combo.currentText())
-        if not sw_key:
+        if not sw_key or sw_key == self.active_snapshot.software:
             return
+        old_key = self.active_snapshot.software
+        if self.active_snapshot.working_versions:
+            ans = QMessageBox.question(
+                self,
+                "Change Component App",
+                f"Change '{self.active_component_path}' from {old_key or '(none)'} to {sw_key}?\n\n"
+                "Launching, Version Up and DCC actions for this component will use the new app.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if ans != QMessageBox.StandardButton.Yes:
+                self.insp_software_combo.blockSignals(True)
+                idx = self.insp_software_combo.findData(old_key)
+                if idx >= 0:
+                    self.insp_software_combo.setCurrentIndex(idx)
+                self.insp_software_combo.blockSignals(False)
+                return
         self.active_snapshot.software = sw_key
         save_component_snapshot(self.active_project_root, self.active_snapshot)
         self._update_software_exe_hint(sw_key)
@@ -3518,16 +3736,19 @@ class ObolMainWindow(QMainWindow):
     def _action_new_repo_asset(self) -> None:
         if not self.active_project_root or not self.active_component_path:
             return
-        name, ok = QInputDialog.getText(
+        dlg = NewSlotDialog(
             self,
-            "New Repo Asset Slot",
-            "Enter asset name (or category/name, e.g. 'lead_vocal' or 'audio/lead_vocal'):",
+            title="New Repo Asset",
+            prompt="Asset name, optionally with a category (e.g. 'lead_vocal' or 'audio/lead_vocal'):",
+            root_label="repo",
+            existing=list(self.active_snapshot.repo_assets.keys()) if self.active_snapshot else [],
+            placeholder="audio/lead_vocal",
         )
-        if ok and name.strip():
+        if dlg.exec() == NewSlotDialog.DialogCode.Accepted:
             asset = self.workspace.create_repo_asset(
                 self.active_project_root,
                 self.active_component_path,
-                asset_path=name.strip(),
+                asset_path=dlg.normalized_name(),
             )
             self.selected_repo_asset_path = asset.asset_path
             self._refresh_component_triad()
@@ -3536,16 +3757,19 @@ class ObolMainWindow(QMainWindow):
     def _action_new_deliverable(self) -> None:
         if not self.active_project_root or not self.active_component_path:
             return
-        name, ok = QInputDialog.getText(
+        dlg = NewSlotDialog(
             self,
-            "New Published Deliverable Slot",
-            "Enter deliverable name (e.g. 'main', 'stems', 'midi_pack'):",
+            title="New Deliverable",
+            prompt="Deliverable name (e.g. 'main', 'stems', 'midi_pack'):",
+            root_label="published",
+            existing=list(self.active_snapshot.published_deliverables.keys()) if self.active_snapshot else [],
+            placeholder="stems",
         )
-        if ok and name.strip():
+        if dlg.exec() == NewSlotDialog.DialogCode.Accepted:
             deliv = self.workspace.create_published_deliverable(
                 self.active_project_root,
                 self.active_component_path,
-                deliverable_name=name.strip(),
+                deliverable_name=dlg.normalized_name(),
             )
             self.selected_deliverable_path = deliv.deliverable_path
             self._refresh_component_triad()
@@ -3591,16 +3815,19 @@ class ObolMainWindow(QMainWindow):
         if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
             return
         if source_paths is None:
-            if allow_fast_drop and self.hub.config.fast_drop:
-                files, _ = QFileDialog.getOpenFileNames(self, "Select File(s) to Ingest into repo/")
-                if not files:
-                    return
-                resolved_paths = [Path(f) for f in files]
-            else:
-                resolved_paths = []
+            title = (
+                f"Select File(s) for a New Version of '{existing_asset_path}'"
+                if existing_asset_path
+                else "Select File(s) to Ingest into repo/"
+            )
+            files, _ = QFileDialog.getOpenFileNames(self, title)
+            if not files:
+                return
+            resolved_paths = [Path(f) for f in files]
         else:
-            resolved_paths = [p for p in source_paths if p.is_file()]
+            resolved_paths = expand_dropped_paths(source_paths)
             if not resolved_paths:
+                self.show_status_message("⚠ Nothing to ingest — no files found in the dropped item(s)", level="warning")
                 return
 
         def _suggest_for_file(sf: Path) -> str:
@@ -3702,7 +3929,10 @@ class ObolMainWindow(QMainWindow):
         if not self.active_project_root or not self.active_component_path:
             return
         default_deliv = self.selected_deliverable_path if self.selected_deliverable_path and self.selected_deliverable_path != "__legacy__" else "main"
-        self._publish_flow([], default_deliverable=default_deliv, allow_fast_drop=False)
+        files, _ = QFileDialog.getOpenFileNames(self, f"Select File(s) to Publish to {default_deliv}/")
+        if not files:
+            return
+        self._publish_flow([Path(f) for f in files], default_deliverable=default_deliv, allow_fast_drop=False)
 
     def _action_publish_from_selected_working(self) -> None:
         if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
@@ -3723,7 +3953,11 @@ class ObolMainWindow(QMainWindow):
                 raw = str(target_item.data(0, Qt.ItemDataRole.UserRole) or "")
                 if raw and raw != "__legacy__":
                     default_deliv = raw
-        self._publish_flow([p for p in paths if p.is_file()], default_deliverable=default_deliv, allow_fast_drop=True)
+        files = expand_dropped_paths(paths)
+        if not files:
+            self.show_status_message("⚠ Nothing to publish — no files found in the dropped item(s)", level="warning")
+            return
+        self._publish_flow(files, default_deliverable=default_deliv, allow_fast_drop=True)
 
     def _handle_published_version_drop(self, paths: list[Path], target_item: object) -> None:
         default_deliv = (
@@ -3737,8 +3971,12 @@ class ObolMainWindow(QMainWindow):
             if isinstance(data, tuple) and len(data) >= 3 and data[1] != "__legacy__":
                 default_deliv = str(data[1])
                 target_ver = int(data[2])
+        files = expand_dropped_paths(paths)
+        if not files:
+            self.show_status_message("⚠ Nothing to publish — no files found in the dropped item(s)", level="warning")
+            return
         self._publish_flow(
-            [p for p in paths if p.is_file()],
+            files,
             default_deliverable=default_deliv,
             default_target_version=target_ver,
             allow_fast_drop=True,
@@ -3842,13 +4080,13 @@ class ObolMainWindow(QMainWindow):
         self.selected_deliverable_path = deliv_path
         if open_folder_in_os(export_dir):
             self.show_status_message(
-                f"Opened export folder {deliv_path}/v{ver_num:03d}/ — click 'Manual Export → 2. Sync Rendered Exports' after rendering"
+                f"Opened export folder {deliv_path}/v{ver_num:03d}/ — click '② Register Exports' after rendering"
             )
         else:
             QMessageBox.information(
                 self,
                 "Export Folder Ready",
-                f"Export multiple file types into:\n{export_dir}\n\nThen click 'Manual Export → 2. Sync Rendered Exports' to register published/{deliv_path}/v{ver_num:03d}/.",
+                f"Export multiple file types into:\n{export_dir}\n\nThen click '② Register Exports' to register published/{deliv_path}/v{ver_num:03d}/.",
             )
 
     def _action_sync_published_folder(self) -> None:
@@ -4358,7 +4596,7 @@ class ObolMainWindow(QMainWindow):
     def _action_import_files_into_reaper(self, paths: list[Path], mode: str = "new_track") -> None:
         self._dispatch_send_to_dcc("reaper", paths, mode_id=mode)
 
-    def _action_open_reaper_update_dialog(self) -> None:
+    def _action_open_reaper_update_dialog(self, initial_tab: int = 1) -> None:
         active_rpp = self.reaper_bridge.get_state().active_rpp
         if not active_rpp and self.active_project_root and self.active_component_path and self.active_snapshot:
             ver = self._selected_working_version()
@@ -4377,7 +4615,7 @@ class ObolMainWindow(QMainWindow):
             self.workspace,
             self.reaper_bridge,
             active_rpp=active_rpp,
-            initial_tab=1,
+            initial_tab=initial_tab,
         )
         dlg.exec()
 
@@ -4903,11 +5141,9 @@ class ObolMainWindow(QMainWindow):
             return
         ver = int(raw)
         if self.active_snapshot and self.active_snapshot.software == "resolve":
-            latest_v = max((w.version for w in self.active_snapshot.working_versions), default=0)
-            if ver < latest_v:
-                self._action_restore_resolve_snapshot(ver)
-            else:
-                self._action_open_resolve_project()
+            # Double-click always opens the linked Resolve project; restoring an older .drp snapshot
+            # is an explicit context-menu action so it can't happen by accident.
+            self._action_open_resolve_project()
             return
         self._action_launch_working(ver)
 
@@ -4932,6 +5168,40 @@ class ObolMainWindow(QMainWindow):
         if isinstance(data, tuple) and data[0] == "file":
             target = self.active_project_root / self.active_component_path / str(data[3])
             self._launch_arbitrary_file(target)
+        else:
+            # Release (vNNN) row: open its folder
+            self._open_selected_item_folder_quiet()
+
+    def _on_repo_asset_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        """Double-clicking an asset opens its latest version (categories just expand/collapse)."""
+        if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
+            return
+        if item.data(0, Qt.ItemDataRole.UserRole + 1) != "repo_asset":
+            return
+        asset = self.active_snapshot.repo_assets.get(str(item.data(0, Qt.ItemDataRole.UserRole) or ""))
+        if not asset or not asset.versions:
+            return
+        latest = max(asset.versions, key=lambda v: v.version)
+        if latest.primary_file:
+            self._launch_arbitrary_file(self.active_project_root / self.active_component_path / latest.primary_file)
+
+    def _on_published_deliverable_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
+        """Double-clicking a deliverable opens its published/<name>/ folder."""
+        if not self.active_project_root or not self.active_component_path:
+            return
+        if item.data(0, Qt.ItemDataRole.UserRole + 1) != "deliverable":
+            return
+        dpath = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+        folder = self.active_project_root / self.active_component_path / "published"
+        if dpath and dpath != "__legacy__":
+            folder = folder / dpath
+        if not open_folder_in_os(folder):
+            self.show_status_message(f"⚠ Folder not found: {folder}", level="warning")
+
+    def _open_selected_item_folder_quiet(self) -> None:
+        folder = self._selected_item_folder()
+        if folder is None or not open_folder_in_os(folder):
+            self.show_status_message("⚠ Folder not found on disk", level="warning")
 
     def _action_reaper_increment_save(
         self,
@@ -5327,11 +5597,9 @@ class ObolMainWindow(QMainWindow):
             else None
         )
         act_resolve_link = menu.addAction("Link / Create Resolve Project…") if is_resolve else None
-        act_open_tab = (
-            menu.addAction(f"Open v{ver:03d} in New REAPER Tab")
-            if (self.active_snapshot and self.active_snapshot.software == "reaper")
-            else None
-        )
+        is_reaper = bool(self.active_snapshot and self.active_snapshot.software == "reaper")
+        act_open_tab = menu.addAction(f"Open v{ver:03d} in New REAPER Tab") if is_reaper else None
+        act_reaper_imp = menu.addAction("Import Assets into REAPER…") if is_reaper else None
         if self.active_snapshot and self.active_project_root and self.active_component_path:
             w_bundle = next((v for v in self.active_snapshot.working_versions if v.version == ver), None)
             w_file = (
@@ -5347,7 +5615,7 @@ class ObolMainWindow(QMainWindow):
         is_fc = bool(self.active_snapshot and self.active_snapshot.software == "filmcraft")
         act_fc_imp = menu.addAction("Import Media into FilmCraft…") if is_fc else None
         act_fc_pub = menu.addAction("Export && Publish from FilmCraft…") if is_fc else None
-        act_vup = menu.addAction(f"Version Up from v{ver:03d}…")
+        act_vup = menu.addAction("Snapshot .drp from Resolve" if is_resolve else f"Version Up from v{ver:03d}")
         act_pub = menu.addAction(f"Publish from v{ver:03d}…")
         act_seed = menu.addAction("Save as Working Seed Template…")
         menu.addSeparator()
@@ -5368,6 +5636,8 @@ class ObolMainWindow(QMainWindow):
             self._action_link_resolve_project()
         elif act_open_tab is not None and chosen == act_open_tab:
             self._action_launch_working(ver, new_tab=True)
+        elif act_reaper_imp is not None and chosen == act_reaper_imp:
+            self._action_open_reaper_update_dialog(initial_tab=0)
         elif act_fc_imp is not None and chosen == act_fc_imp:
             self._action_import_dialog_filmcraft(version=ver)
         elif act_fc_pub is not None and chosen == act_fc_pub:
@@ -5375,7 +5645,12 @@ class ObolMainWindow(QMainWindow):
         elif chosen == act_vup:
             self._action_version_up_working(source_version=ver)
         elif chosen == act_pub:
-            self._publish_flow([], default_deliverable="main", default_working_version=ver)
+            default_deliv = (
+                self.selected_deliverable_path
+                if self.selected_deliverable_path and self.selected_deliverable_path != "__legacy__"
+                else "main"
+            )
+            self._publish_flow([], default_deliverable=default_deliv, default_working_version=ver)
         elif chosen == act_seed:
             self._save_working_as_seed_template(ver)
         elif chosen == act_copy_meta:
@@ -5414,6 +5689,7 @@ class ObolMainWindow(QMainWindow):
             return
         menu = QMenu(self)
         selected_assets = self._selected_repo_asset_paths()
+        act_open_latest = menu.addAction("Open Latest Version")
         act_new_v = menu.addAction("+ Ingest New Version…")
         act_exp = menu.addAction("Open Asset Folder in Explorer")
         menu.addSeparator()
@@ -5430,7 +5706,9 @@ class ObolMainWindow(QMainWindow):
         menu.addSeparator()
         act_del = menu.addAction("Delete Named Repo Asset…")
         chosen = menu.exec(self.repo_asset_tree.viewport().mapToGlobal(pos))
-        if chosen == act_new_v:
+        if chosen == act_open_latest:
+            self._on_repo_asset_double_clicked(item, 0)
+        elif chosen == act_new_v:
             self._action_ingest_repo_version()
         elif chosen == act_exp:
             self._action_open_in_explorer()
@@ -5484,7 +5762,17 @@ class ObolMainWindow(QMainWindow):
 
     def _ctx_published_deliverable_tree(self, pos: QPoint) -> None:
         item = self.published_deliverable_tree.itemAt(pos)
-        if item is None or item.data(0, Qt.ItemDataRole.UserRole + 1) == "deliv_category":
+        if item is None:
+            return
+        if item.data(0, Qt.ItemDataRole.UserRole + 1) == "deliv_category":
+            cat = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+            cmenu = QMenu(self)
+            act_cat_exp = cmenu.addAction(f"Open 'published/{cat}/' in Explorer")
+            if cmenu.exec(self.published_deliverable_tree.viewport().mapToGlobal(pos)) == act_cat_exp:
+                if self.active_project_root and self.active_component_path:
+                    folder = self.active_project_root / self.active_component_path / "published" / cat
+                    if not open_folder_in_os(folder):
+                        self.show_status_message(f"⚠ Folder not found: {folder}", level="warning")
             return
         menu = QMenu(self)
         act_pub = menu.addAction("+ Publish New Release…")

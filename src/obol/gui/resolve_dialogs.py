@@ -43,6 +43,7 @@ from obol.gui.components import (
     DCCAssetBrowserWidget,
     DialogFooter,
     confirm_destructive_action,
+    remember_dialog_fields,
     repolish,
     cached_importable_assets,
     run_with_busy_state,
@@ -214,6 +215,7 @@ class ResolveImportDialog(QDialog):
 
         if "media_pool_clips" in self.context_data:
             self._populate_updates_from_clips(list(self.context_data.get("media_pool_clips") or []))
+        remember_dialog_fields(self, "resolve_import", {})
 
     def _refresh_bridge_pill(self) -> None:
         if self.result_file is not None:
@@ -783,6 +785,7 @@ class ResolveExportPublishDialog(QDialog):
             if idx >= 0:
                 self.project_combo.setCurrentIndex(idx)
         self._reload_components(preselect_comp=init_comp)
+        remember_dialog_fields(self, "resolve_export", {"method": self.method_combo})
 
     def _current_target(self) -> tuple[str, Optional[Path], str, int]:
         pname = self.project_combo.currentText()

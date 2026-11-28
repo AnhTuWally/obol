@@ -230,6 +230,20 @@ def save_component_snapshot(
     return False
 
 
+def read_component_history(project_root: Path, component_path: str, limit: int = 50) -> list[LedgerEvent]:
+    """Returns the component's most recent ledger events (newest first), including compacted archives."""
+    meta_dir = get_component_meta_dir(project_root, component_path)
+    files = sorted((meta_dir / "archive").glob("events_*.jsonl")) if (meta_dir / "archive").is_dir() else []
+    files.append(meta_dir / "events.jsonl")
+    events: list[LedgerEvent] = []
+    for f in reversed(files):  # newest file first; stop once we have enough
+        evts, _warnings = read_events_fault_tolerant(f)
+        events.extend(reversed(evts))
+        if len(events) >= limit:
+            break
+    return events[:limit]
+
+
 def load_component_snapshot(project_root: Path, component_path: str) -> ComponentSnapshot:
     """Loads snapshot.toml for a component, healing from .bak, events.jsonl, or disk if needed."""
     norm_comp = normalize_rel_path(component_path)
