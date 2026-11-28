@@ -146,9 +146,11 @@ class TestProjectManagementGUI(unittest.TestCase):
 
         # Search filters rows
         dlg.search_edit.setText("beta")
+        dlg._search_timer.timeout.emit()  # flush the debounce
         self.assertEqual(dlg.table.rowCount(), 1)
         self.assertEqual(dlg._selected_project_name_in_table(), "beta_proj")
         dlg.search_edit.clear()
+        dlg._search_timer.timeout.emit()
         self.assertEqual(dlg.table.rowCount(), 2)
 
         # Archive alpha_proj via selection toggle
@@ -201,10 +203,6 @@ class TestProjectManagementGUI(unittest.TestCase):
         self.assertIn("2 archived projects", win.welcome_archived_hint.text())
         win.close()
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_closing_project_manager_keeps_explicitly_opened_archived_project(self) -> None:
         from unittest import mock
 
@@ -231,3 +229,7 @@ if __name__ == "__main__":
             win.open_projects_and_vault_dialog()
         self.assertEqual(win.active_project_name, "")
         win.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -44,6 +44,7 @@ from obol.gui.components import (
     DialogFooter,
     confirm_destructive_action,
     repolish,
+    cached_importable_assets,
     run_with_busy_state,
 )
 from obol.gui.theme import apply_studio_dark_theme
@@ -441,9 +442,8 @@ class ReaperImportDialog(QDialog):
         needle = self.search_edit.text().strip().lower()
         curr_comp = self._ctx.component_path if (self._ctx and self._ctx.project_root.resolve() == proot.resolve()) else ""
         # When scope is 'repo' and we know curr_comp, restrict repo assets to curr_comp; otherwise list all
-        items = self.workspace.list_importable_assets(
-            proot,
-            current_component=(curr_comp if scope == "repo" else ""),
+        items = cached_importable_assets(
+            self, self.workspace, proot, (curr_comp if scope == "repo" else "")
         )
 
         for entry in items:

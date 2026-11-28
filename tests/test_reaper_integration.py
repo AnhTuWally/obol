@@ -331,7 +331,7 @@ class TestReaperIntegration(unittest.TestCase):
         win = ObolMainWindow(hub=self.hub, initial_project="gui_reaper", initial_component="audio")
         self.assertEqual(win.active_project_name, "gui_reaper")
         self.assertEqual(win.active_component_path, "audio")
-        self.assertIn("REAPER:", win.reaper_status_pill.text())
+        self.assertIn("REAPER:", win.dcc_state_text["reaper"])
         self.assertFalse(hasattr(win, "vup_launch_btn"))
 
         # Verify OS drag-out MIME data on working_list & published_version_tree

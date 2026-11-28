@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 from pathlib import Path
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
-from PySide6.QtCore import QObject, QThread, Qt, QUrl, Slot
+from PySide6.QtCore import QObject, QThread, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -108,6 +109,28 @@ class InlineStatusBanner(QLabel):
         self.hide()
 
 
+def show_inline_validation(dialog: QWidget, message: str, level: str = "error") -> InlineStatusBanner:
+    """Shows a non-modal validation message inside `dialog` (just above its footer) instead of a pop-up.
+
+    The banner is created on first use and reused; it hides itself again when `message` is empty.
+    """
+    banner = getattr(dialog, "_validation_banner", None)
+    if banner is None or not _qt_is_valid(banner):
+        banner = InlineStatusBanner(dialog)
+        layout = dialog.layout()
+        if layout is not None:
+            # Insert above the last item (conventionally the DialogFooter)
+            idx = max(0, layout.count() - 1)
+            insert = getattr(layout, "insertWidget", None)
+            if callable(insert):
+                insert(idx, banner)
+            else:
+                layout.addWidget(banner)
+        dialog._validation_banner = banner  # type: ignore[attr-defined]
+    banner.set_feedback(message, level)
+    return banner
+
+
 class DialogFooter(QWidget):
     """Consistent dialog footer enforcing [left widgets] [stretch] [Cancel/Close] [Primary]."""
 
@@ -189,19 +212,54 @@ class _BusyCoordinator(QObject):
         self._on_complete()
 
 
+@contextlib.contextmanager
+def busy_cursor() -> Iterator[None]:
+    """Shows a wait cursor for short blocking calls (e.g. a quick bridge round-trip) on the UI thread."""
+    QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+    try:
+        yield
+    finally:
+        QApplication.restoreOverrideCursor()
+
+
+class _ProgressRelay(QObject):
+    """Lives on the GUI thread; `report()` may be called from any thread (signal is queued across threads)."""
+
+    message = Signal(str)
+
+    def report(self, text: str) -> None:
+        self.message.emit(str(text))
+
+
 def run_with_busy_state(
     parent: Optional[QWidget],
-    work_fn: Callable[[], Any],
+    work_fn: Callable[..., Any],
     *,
     on_success: Optional[Callable[[Any], None]] = None,
     on_error: Optional[Callable[[Exception], None]] = None,
     disable_widgets: Sequence[QWidget] = (),
     busy_message: str = "",
     status_callback: Optional[Callable[[str], None]] = None,
+    with_progress: bool = False,
 ) -> Any:
-    """Executes work_fn synchronously in offscreen mode or in a QThread with WaitCursor on desktop."""
+    """Executes work_fn synchronously in offscreen mode or in a QThread with WaitCursor on desktop.
+
+    With `with_progress=True`, work_fn is called as `work_fn(progress)` where `progress(text)` is
+    thread-safe and forwards text to `status_callback` on the GUI thread (e.g. "Copying 3/12…").
+    """
     app = QApplication.instance()
     prev_states: list[tuple[QWidget, bool]] = [(w, w.isEnabled()) for w in disable_widgets if w is not None]
+
+    relay: Optional[_ProgressRelay] = None
+    if with_progress:
+        relay = _ProgressRelay()
+        if status_callback is not None:
+            relay.message.connect(status_callback)
+        _relay_ref = relay
+        _raw_work_fn = work_fn
+
+        def work_fn() -> Any:  # type: ignore[no-redef]
+            return _raw_work_fn(_relay_ref.report)
 
     def _set_disabled(disabled: bool) -> None:
         for w, was_enabled in prev_states:
@@ -235,6 +293,8 @@ def run_with_busy_state(
     QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
 
     thread = _BusyThread(work_fn)
+    if relay is not None:
+        thread._progress_relay = relay  # type: ignore[attr-defined]  # keep alive for the thread's lifetime
     pair: list[tuple[QThread, QObject]] = []
 
     def _on_thread_finished() -> None:
@@ -275,6 +335,19 @@ def run_with_busy_state(
     thread.finished.connect(coordinator.handle_thread_finished, Qt.ConnectionType.QueuedConnection)
     thread.start()
     return None
+
+
+def cached_importable_assets(owner: Any, workspace: Any, project_root: Path, current_component: str = "") -> list[dict]:
+    """Per-dialog cache for `workspace.list_importable_assets` (a full project scan).
+
+    Typing in a filter box re-filters the cached rows instead of rescanning the disk every keystroke.
+    Call `owner._importable_cache.clear()` to force a rescan.
+    """
+    cache: dict[tuple[str, str], list[dict]] = owner.__dict__.setdefault("_importable_cache", {})
+    key = (str(project_root), current_component)
+    if key not in cache:
+        cache[key] = list(workspace.list_importable_assets(project_root, current_component=current_component))
+    return cache[key]
 
 
 def attach_search_icon(line_edit: QLineEdit) -> QAction:

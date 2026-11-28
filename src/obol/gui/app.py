@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QPoint, QSettings, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QKeySequence, QPixmap, QShortcut
@@ -66,6 +67,7 @@ from obol.gui.components import (
     confirm_destructive_action,
     open_folder_in_os,
     repolish,
+    busy_cursor,
     run_with_busy_state,
 )
 from obol.gui.dialogs import (
@@ -93,6 +95,7 @@ from obol.gui.resolve_dialogs import (
     ResolveRestoreSnapshotDialog,
 )
 from obol.gui.software_icons import get_software_icon, resolve_software_icon
+from obol.gui.status_poller import BackgroundPoller
 from obol.gui.theme import apply_studio_dark_theme
 from obol.gui.tokens import (
     ACCENT_LIGHT,
@@ -109,7 +112,7 @@ from obol.plugins.integrations import DCCIntegrationManager
 from obol.plugins.media_registry import DCCMediaRegistry
 from obol.plugins.reaper_bridge import ReaperBridgeClient
 from obol.plugins.reaper_installer import ReaperInstaller
-from obol.plugins.resolve_bridge import ResolveBridgeClient
+from obol.plugins.resolve_bridge import ResolveBridgeClient, ResolveSessionState
 from obol.plugins.resolve_installer import ResolveInstaller
 from obol.plugins.send_registry import DCCSendContext, DCCSendRegistry, DCCSendResult, ResolvedDCCTarget
 
@@ -397,9 +400,6 @@ class ObolMainWindow(QMainWindow):
         self.component_tree.orderChanged.connect(self._on_component_order_changed)
         p1_layout.addWidget(self.component_tree, 1)
 
-        # Hidden legacy label kept for compatibility; Vault status lives cleanly in bottom status pill
-        self.vault_status_label = QLabel("")
-        self.vault_status_label.hide()
         self.main_splitter.addWidget(pane1)
 
         # Pane 2: Center Triad Workspace vs Group Overview Stack
@@ -898,7 +898,7 @@ class ObolMainWindow(QMainWindow):
         self.reaper_inc_save_btn.setToolTip(
             "Use REAPER Save As to save directly to the next working version while keeping it open (Ctrl+Shift+S)"
         )
-        self.reaper_inc_save_btn.clicked.connect(self._action_reaper_increment_save)
+        self.reaper_inc_save_btn.clicked.connect(lambda: self._action_reaper_increment_save())
         row_reaper.addWidget(self.reaper_inc_save_btn, 1)
 
         self.reaper_update_media_btn = QPushButton("Update Media/MIDI…")
@@ -1105,12 +1105,6 @@ class ObolMainWindow(QMainWindow):
         sb_layout.setContentsMargins(14, 5, 14, 5)
         sb_layout.setSpacing(10)
 
-        # Hidden legacy path widgets preserved for internal/test compatibility
-        self.active_path_btn = QPushButton("")
-        self.active_path_btn.hide()
-        self.active_path_label = QLabel("")
-        self.active_path_label.hide()
-
         self.client_root_btn = QPushButton()
         self.client_root_btn.setObjectName("BreadcrumbButton")
         self.client_root_btn.setIcon(get_icon("folder", TEXT_MUTED, ICON_SM))
@@ -1119,10 +1113,10 @@ class ObolMainWindow(QMainWindow):
         self.client_root_btn.clicked.connect(self._prompt_change_client_root)
 
         self.status_feedback_label = QLabel("")
-        self.status_feedback_label.setObjectName("SuccessText")
+        self.status_feedback_label.setObjectName("InfoText")
         self._feedback_timer = QTimer(self)
         self._feedback_timer.setSingleShot(True)
-        self._feedback_timer.timeout.connect(lambda: self.status_feedback_label.setText(""))
+        self._feedback_timer.timeout.connect(self._clear_status_message)
 
         self.dcc_status_pill = QPushButton("DCC: Setup…")
         self.dcc_status_pill.setObjectName("StatusPillLocal")
@@ -1130,13 +1124,18 @@ class ObolMainWindow(QMainWindow):
         self.dcc_status_pill.setToolTip("Manage REAPER, DaVinci Resolve, FilmCraft, and DCC integrations")
         self.dcc_status_pill.clicked.connect(lambda: self.open_integrations_manager_dialog(""))
 
-        # Hidden per-DCC pills kept updated for test compatibility without cluttering the status bar
-        self.reaper_status_pill = QPushButton("REAPER: Offline", self)
-        self.reaper_status_pill.hide()
-        self.resolve_status_pill = QPushButton("Resolve: Offline", self)
-        self.resolve_status_pill.hide()
-        self.filmcraft_status_pill = QPushButton("FilmCraft: Offline", self)
-        self.filmcraft_status_pill.hide()
+        # Per-DCC status summary lines (shown in the DCC pill tooltip), filled by the background poller
+        self.dcc_state_text: dict[str, str] = {
+            "reaper": "REAPER: Offline",
+            "resolve": "Resolve: Offline",
+            "filmcraft": "FilmCraft: Offline",
+        }
+        self._last_resolve_state: Any = None
+        self._reports_cache: Optional[list[Any]] = None
+        self._reports_cache_ts: float = 0.0
+        self._last_poll_ts: float = 0.0
+        self._status_poller = BackgroundPoller(self)
+        self._status_poller.resultReady.connect(self._apply_dcc_poll_result)
 
         self.vault_status_pill = QPushButton("Standalone Local")
         self.vault_status_pill.setObjectName("StatusPillLocal")
@@ -1150,11 +1149,12 @@ class ObolMainWindow(QMainWindow):
         sb_layout.addWidget(self.vault_status_pill)
         root_layout.addWidget(status_bar)
 
-        self._reaper_poll_timer = QTimer(self)
-        self._reaper_poll_timer.setInterval(3000)
-        self._reaper_poll_timer.timeout.connect(self._refresh_reaper_status_pill)
+        # DCC status: polled off the UI thread. Every 3 s while the window is active, every 15 s otherwise.
+        self._dcc_poll_timer = QTimer(self)
+        self._dcc_poll_timer.setInterval(3000)
+        self._dcc_poll_timer.timeout.connect(self._on_dcc_poll_tick)
         if QApplication.platformName() != "offscreen":
-            self._reaper_poll_timer.start()
+            self._dcc_poll_timer.start()
 
         self._install_shortcuts()
         self._restore_window_geometry()
@@ -1389,9 +1389,74 @@ class ObolMainWindow(QMainWindow):
         settings.setValue("repo_splitter_state", self.r_splitter.saveState())
         settings.setValue("pub_splitter_state", self.p_splitter.saveState())
 
-    def show_status_message(self, message: str, duration_ms: int = 4000) -> None:
+    _STATUS_LEVEL_STYLES = {
+        "info": "InfoText",
+        "success": "SuccessText",
+        "warning": "WarningText",
+        "error": "ErrorText",
+    }
+
+    @staticmethod
+    def _infer_status_level(message: str) -> str:
+        head = message.lstrip()[:1]
+        low = message.lower()
+        if head in ("✓", "✔"):
+            return "success"
+        if head in ("✗", "✖", "❌") or "failed" in low or low.startswith("error"):
+            return "error"
+        if head == "⚠" or low.startswith(("no ", "cannot", "can't", "could not", "nothing")) or "not available" in low:
+            return "warning"
+        return "info"
+
+    def show_status_message(self, message: str, duration_ms: int = 4000, level: str = "") -> None:
+        """Shows a transient status-bar message styled by level (info/success/warning/error).
+
+        When `level` is omitted it is inferred from the message ("✓ …" success, "⚠ …" warning, …).
+        Warnings and errors stay visible longer.
+        """
+        lvl = level or self._infer_status_level(message)
         self.status_feedback_label.setText(message)
+        self.status_feedback_label.setObjectName(self._STATUS_LEVEL_STYLES.get(lvl, "InfoText"))
+        _repolish(self.status_feedback_label)
+        if lvl in ("warning", "error"):
+            duration_ms = max(duration_ms, 8000)
         self._feedback_timer.start(duration_ms)
+
+    def _run_long_op(
+        self,
+        work: Callable[..., Any],
+        on_done: Callable[[Any], None],
+        *,
+        busy: str,
+        error_title: str,
+        with_progress: bool = False,
+    ) -> None:
+        """Runs file-copy / bridge work off the UI thread with a busy cursor and status message.
+
+        The workspace panes are disabled while it runs so the selection can't change under the
+        operation. Failures are shown in the status bar (red) and in a warning dialog.
+        """
+
+        def _on_error(exc: Exception) -> None:
+            self.show_status_message(f"✗ {error_title}: {exc}", level="error")
+            if QApplication.platformName() == "offscreen":
+                raise exc
+            QMessageBox.warning(self, error_title, str(exc))
+
+        run_with_busy_state(
+            self,
+            work,
+            on_success=on_done,
+            on_error=_on_error,
+            disable_widgets=[w for w in (getattr(self, "central_stack", None), getattr(self, "project_combo", None)) if w],
+            busy_message=busy,
+            status_callback=self.show_status_message,
+            with_progress=with_progress,
+        )
+
+    def _clear_status_message(self) -> None:
+        self.status_feedback_label.setText("")
+        self.status_feedback_label.setToolTip("")
 
     def _register_existing_project_shortcut(self) -> None:
         folder = QFileDialog.getExistingDirectory(
@@ -1415,8 +1480,10 @@ class ObolMainWindow(QMainWindow):
                 event.ignore()  # type: ignore[attr-defined]
             return
         self._save_window_geometry()
-        if hasattr(self, "_reaper_poll_timer"):
-            self._reaper_poll_timer.stop()
+        if hasattr(self, "_dcc_poll_timer"):
+            self._dcc_poll_timer.stop()
+        if hasattr(self, "_status_poller"):
+            self._status_poller.shutdown()
         super().closeEvent(event)  # type: ignore[arg-type]
 
     def _confirm_discard_or_save_dirty_metadata(self) -> bool:
@@ -1446,29 +1513,74 @@ class ObolMainWindow(QMainWindow):
             return False
         return False
 
+    # ---------------- DCC status polling (background) ----------------
+    _REPORTS_TTL_S = 60.0
+    _IDLE_POLL_S = 15.0
+
+    def _on_dcc_poll_tick(self) -> None:
+        if not self.isActiveWindow() and (time.monotonic() - self._last_poll_ts) < self._IDLE_POLL_S:
+            return
+        self._request_dcc_status_refresh()
+
+    def _request_dcc_status_refresh(self, force_reports: bool = False) -> None:
+        """Gathers bridge/integration/target state on the poller thread; the UI applies it when ready."""
+        self._last_poll_ts = time.monotonic()
+        want_reports = (
+            force_reports
+            or self._reports_cache is None
+            or (time.monotonic() - self._reports_cache_ts) > self._REPORTS_TTL_S
+        )
+        ctx = self._make_dcc_send_context()
+        reaper_bridge = self.reaper_bridge
+        resolve_bridge = self.resolve_bridge
+        filmcraft_bridge = self.filmcraft_bridge
+        integration_manager = self.integration_manager
+        send_registry = self.send_registry
+
+        def _job() -> dict[str, Any]:
+            return {
+                "reaper": reaper_bridge.get_state(),
+                "resolve": resolve_bridge.get_state(),
+                "filmcraft": filmcraft_bridge.get_state(query_live=False),
+                "reports": integration_manager.list_reports() if want_reports else None,
+                "targets": send_registry.resolve_targets(ctx),
+            }
+
+        self._status_poller.submit(_job)
+
     def _refresh_reaper_status_pill(self) -> None:
-        st = self.reaper_bridge.get_state()
+        """Backwards-compatible entry point: request a fresh DCC status poll (incl. integration reports)."""
+        self._request_dcc_status_refresh(force_reports=True)
+
+    def _apply_dcc_poll_result(self, result: Any) -> None:
+        if isinstance(result, Exception) or not isinstance(result, dict):
+            return
+        st = result["reaper"]
         if st.connected:
             ver_txt = f" ({st.reaper_version})" if st.reaper_version else ""
-            self.reaper_status_pill.setText(f"REAPER: Connected{ver_txt}")
+            self.dcc_state_text["reaper"] = f"REAPER: Connected{ver_txt}"
         else:
-            self.reaper_status_pill.setText("REAPER: Offline")
+            self.dcc_state_text["reaper"] = "REAPER: Offline"
 
-        rst = self.resolve_bridge.get_state()
+        rst = result["resolve"]
+        self._last_resolve_state = rst
         if rst.connected:
             mode_txt = "Studio" if rst.mode == "studio_api" else "Bridge"
-            self.resolve_status_pill.setText(f"Resolve: {mode_txt}")
+            self.dcc_state_text["resolve"] = f"Resolve: {mode_txt}"
         else:
-            self.resolve_status_pill.setText("Resolve: Offline")
+            self.dcc_state_text["resolve"] = "Resolve: Offline"
         self._refresh_resolve_project_banner(state=rst)
 
-        fst = self.filmcraft_bridge.get_state(query_live=False)
+        fst = result["filmcraft"]
         if fst.connected:
-            self.filmcraft_status_pill.setText(f"FilmCraft: Live (:{fst.control_port})")
+            self.dcc_state_text["filmcraft"] = f"FilmCraft: Live (:{fst.control_port})"
         else:
-            self.filmcraft_status_pill.setText("FilmCraft: Offline")
+            self.dcc_state_text["filmcraft"] = "FilmCraft: Offline"
 
-        reports = self.integration_manager.list_reports()
+        if result.get("reports") is not None:
+            self._reports_cache = list(result["reports"])
+            self._reports_cache_ts = time.monotonic()
+        reports = self._reports_cache or []
         live_names = [r.display_name.split()[0] for r in reports if r.bridge_connected]
         drift_cnt = sum(1 for r in reports if r.needs_update)
         inst_cnt = sum(1 for r in reports if r.installed)
@@ -1484,16 +1596,13 @@ class ObolMainWindow(QMainWindow):
         else:
             self.dcc_status_pill.setText("DCC: Setup…")
             self.dcc_status_pill.setObjectName("StatusPillLocal")
-        tooltip_lines = [
-            f"• {self.reaper_status_pill.text()}",
-            f"• {self.resolve_status_pill.text()}",
-            f"• {self.filmcraft_status_pill.text()}",
-            "",
-            "Click to manage DCC Integrations",
-        ]
+        tooltip_lines = [f"• {self.dcc_state_text[k]}" for k in ("reaper", "resolve", "filmcraft")]
+        tooltip_lines += ["", "Click to manage DCC Integrations"]
         self.dcc_status_pill.setToolTip("\n".join(tooltip_lines))
         _repolish(self.dcc_status_pill)
-        self._refresh_dcc_target_ui()
+
+        self._cached_dcc_targets = result["targets"]
+        self._refresh_dcc_target_ui(refresh_bridges=False)
 
     def _update_fast_drop_button(self) -> None:
         on = self.hub.config.fast_drop
@@ -1523,7 +1632,7 @@ class ObolMainWindow(QMainWindow):
             self.auto_save_meta_action.blockSignals(True)
             self.auto_save_meta_action.setChecked(self.hub.config.auto_save_metadata)
             self.auto_save_meta_action.blockSignals(False)
-        self._refresh_reaper_status_pill()
+        self._request_dcc_status_refresh()
         self.insp_software_combo.blockSignals(True)
         self.insp_software_combo.clear()
         for k in sorted(self.hub.config.software.keys()):
@@ -1541,15 +1650,12 @@ class ObolMainWindow(QMainWindow):
         if v_status == VaultStatus.ONLINE:
             self.vault_status_pill.setText("Vault Online")
             self.vault_status_pill.setObjectName("StatusPillOnline")
-            self.vault_status_label.setText(f"Vault: {self.hub.config.vault.path}")
         elif v_status == VaultStatus.OFFLINE:
             self.vault_status_pill.setText("Vault Offline")
             self.vault_status_pill.setObjectName("StatusPillOffline")
-            self.vault_status_label.setText(f"Vault offline: {self.hub.config.vault.path}")
         else:
             self.vault_status_pill.setText("Standalone Local")
             self.vault_status_pill.setObjectName("StatusPillLocal")
-            self.vault_status_label.setText("Mode: Standalone Local")
         _repolish(self.vault_status_pill)
 
         active_projects = self.hub.list_active_projects()
@@ -1689,8 +1795,6 @@ class ObolMainWindow(QMainWindow):
         if not self.active_project_name:
             self.active_project_root = None
             self.archived_banner.hide()
-            self.active_path_btn.setText("No project loaded")
-            self.active_path_label.setText("No project loaded — click '+ New Project' to create one")
             self.cred_btn.setEnabled(False)
             self.central_stack.setCurrentIndex(0)
             self._clear_component_triad()
@@ -1793,8 +1897,6 @@ class ObolMainWindow(QMainWindow):
         if first_item is not None:
             self.component_tree.setCurrentItem(first_item)
         else:
-            self.active_path_btn.setText(f"📁 {self.active_project_root}")
-            self.active_path_label.setText(str(self.active_project_root))
             self._clear_component_triad()
 
     def _component_sample_file(self, comp_path: str, snap: ComponentSnapshot) -> Optional[Path]:
@@ -2079,8 +2181,6 @@ class ObolMainWindow(QMainWindow):
         full_path = self.active_project_root / self.active_component_path
         self.comp_breadcrumb_btn.setText(self.active_component_path.replace("/", " / "))
         self.comp_breadcrumb_btn.setToolTip(f"{full_path}\nClick to open in OS Explorer")
-        self.active_path_btn.setText(f"📁 {self.active_project_name} / {self.active_component_path}   ({full_path})")
-        self.active_path_label.setText(str(full_path))
         self._refresh_component_triad()
 
     def _refresh_component_triad(self) -> None:
@@ -2181,7 +2281,10 @@ class ObolMainWindow(QMainWindow):
             self._filter_repo_asset_tree(self.repo_filter_edit.text())
         self.triad_tabs.setTabText(1, f"Repo Assets ({len(snap.repo_assets)})")
         if first_asset_item is not None:
+            # Select without the signal, then run the handler exactly once
+            self.repo_asset_tree.blockSignals(True)
             self.repo_asset_tree.setCurrentItem(first_asset_item)
+            self.repo_asset_tree.blockSignals(False)
             self._on_repo_asset_selected(first_asset_item, None)
         else:
             self.selected_repo_asset_path = ""
@@ -2223,7 +2326,10 @@ class ObolMainWindow(QMainWindow):
 
         self.triad_tabs.setTabText(2, f"Published ({total_pub_releases})")
         if first_deliv_item is not None:
+            # Select without the signal, then run the handler exactly once
+            self.published_deliverable_tree.blockSignals(True)
             self.published_deliverable_tree.setCurrentItem(first_deliv_item)
+            self.published_deliverable_tree.blockSignals(False)
             self._on_published_deliverable_selected(first_deliv_item, None)
         else:
             self.selected_deliverable_path = ""
@@ -3295,19 +3401,26 @@ class ObolMainWindow(QMainWindow):
             vals = dlg.get_values()
             cpath = str(vals["component_path"])
             seed_override = vals.get("seed_override")
-            self.workspace.create_component(
-                project_root=self.active_project_root,
-                component_path=cpath,
-                task_template=str(vals["task_template"]),
-                software_override=str(vals["software_override"]),
-                seed_initial_working=bool(vals["seed_initial_working"]),
-                seed_override=str(seed_override) if seed_override else None,
-                icon=str(vals.get("icon") or ""),
-                color=str(vals.get("color") or ""),
-            )
-            self.active_component_path = cpath
-            self._load_active_project()
-            self.show_status_message(f"✓ Created component '{cpath}'")
+            project_root = self.active_project_root
+
+            def _work() -> None:
+                self.workspace.create_component(
+                    project_root=project_root,
+                    component_path=cpath,
+                    task_template=str(vals["task_template"]),
+                    software_override=str(vals["software_override"]),
+                    seed_initial_working=bool(vals["seed_initial_working"]),
+                    seed_override=str(seed_override) if seed_override else None,
+                    icon=str(vals.get("icon") or ""),
+                    color=str(vals.get("color") or ""),
+                )
+
+            def _done(_res: Any) -> None:
+                self.active_component_path = cpath
+                self._load_active_project()
+                self.show_status_message(f"✓ Created component '{cpath}'")
+
+            self._run_long_op(_work, _done, busy=f"Creating component '{cpath}'…", error_title="Create Component Failed")
 
     def _action_version_up_working(self, source_version: Optional[int] = None) -> None:
         if not self.active_project_root or not self.active_component_path:
@@ -3317,19 +3430,21 @@ class ObolMainWindow(QMainWindow):
             return
         self._flush_pending_metadata_if_autosave()
         src_v = source_version if source_version is not None else self._selected_working_version()
-        bundle = self.workspace.version_up_working(
-            self.active_project_root,
-            self.active_component_path,
-            comment="",
-            source_version=src_v,
-        )
-        self._refresh_component_triad()
-        for i in range(self.working_list.topLevelItemCount()):
-            it = self.working_list.topLevelItem(i)
-            if it.data(0, Qt.ItemDataRole.UserRole) == bundle.version:
-                self.working_list.setCurrentItem(it)
-                break
-        self.show_status_message(f"✓ Created working/{bundle.version_label}")
+        project_root, comp = self.active_project_root, self.active_component_path
+
+        def _work() -> Any:
+            return self.workspace.version_up_working(project_root, comp, comment="", source_version=src_v)
+
+        def _done(bundle: Any) -> None:
+            self._refresh_component_triad()
+            for i in range(self.working_list.topLevelItemCount()):
+                it = self.working_list.topLevelItem(i)
+                if it.data(0, Qt.ItemDataRole.UserRole) == bundle.version:
+                    self.working_list.setCurrentItem(it)
+                    break
+            self.show_status_message(f"✓ Created working/{bundle.version_label}")
+
+        self._run_long_op(_work, _done, busy="Creating next working version…", error_title="Version Up Failed")
 
     def _action_attach_to_selected_release(self) -> None:
         target = self._selected_published_target()
@@ -3363,14 +3478,21 @@ class ObolMainWindow(QMainWindow):
             return
         if not source_paths:
             return
-        if allow_fast_drop and self.hub.config.fast_drop:
-            bundle = self.workspace.ingest_working_files(
-                project_root=self.active_project_root,
-                component_path=self.active_component_path,
-                source_paths=source_paths,
-            )
+        project_root, comp = self.active_project_root, self.active_component_path
+
+        def _done(bundle: Any) -> None:
             self._refresh_component_triad()
             self.show_status_message(f"✓ Ingested working/{bundle.version_label}")
+
+        if allow_fast_drop and self.hub.config.fast_drop:
+            self._run_long_op(
+                lambda: self.workspace.ingest_working_files(
+                    project_root=project_root, component_path=comp, source_paths=source_paths
+                ),
+                _done,
+                busy=f"Ingesting {len(source_paths)} item(s) into working/…",
+                error_title="Ingest Failed",
+            )
             return
 
         next_v = max((v.version for v in self.active_snapshot.working_versions), default=0) + 1
@@ -3378,17 +3500,20 @@ class ObolMainWindow(QMainWindow):
         dlg = IngestWorkingDialog(self, source_paths=source_paths, component_leaf=comp_leaf, next_version_num=next_v)
         if dlg.exec() == IngestWorkingDialog.DialogCode.Accepted:
             vals = dlg.get_values()
-            bundle = self.workspace.ingest_working_files(
-                project_root=self.active_project_root,
-                component_path=self.active_component_path,
-                source_paths=source_paths,
-                comment=str(vals["comment"]),
-                tags=list(vals["tags"]),  # type: ignore[arg-type]
-                copy_mode=str(vals["copy_mode"]),
-                rename_to_convention=bool(vals["rename_to_convention"]),
+            self._run_long_op(
+                lambda: self.workspace.ingest_working_files(
+                    project_root=project_root,
+                    component_path=comp,
+                    source_paths=source_paths,
+                    comment=str(vals["comment"]),
+                    tags=list(vals["tags"]),  # type: ignore[arg-type]
+                    copy_mode=str(vals["copy_mode"]),
+                    rename_to_convention=bool(vals["rename_to_convention"]),
+                ),
+                _done,
+                busy=f"Ingesting {len(source_paths)} item(s) into working/…",
+                error_title="Ingest Failed",
             )
-            self._refresh_component_triad()
-            self.show_status_message(f"✓ Ingested working/{bundle.version_label}")
 
     def _action_new_repo_asset(self) -> None:
         if not self.active_project_root or not self.active_component_path:
@@ -3486,18 +3611,35 @@ class ObolMainWindow(QMainWindow):
                 return f"{category_prefix.strip('/')}/{slug}"
             return auto_path
 
-        if allow_fast_drop and self.hub.config.fast_drop:
-            for src_path in resolved_paths:
-                suggested_path = _suggest_for_file(src_path)
-                asset, _ = self.workspace.ingest_repo_asset(
-                    project_root=self.active_project_root,
-                    component_path=self.active_component_path,
-                    source_file=src_path,
-                    asset_path=suggested_path,
-                )
-                self.selected_repo_asset_path = asset.asset_path
+        project_root, comp = self.active_project_root, self.active_component_path
+
+        def _repo_done(result: tuple[int, str]) -> None:
+            count, last_asset = result
+            if last_asset:
+                self.selected_repo_asset_path = last_asset
             self._refresh_component_triad()
-            self.show_status_message(f"✓ Ingested {len(resolved_paths)} repo file(s)")
+            if count:
+                self.show_status_message(f"✓ Ingested {count} file(s) into repo/")
+
+        if allow_fast_drop and self.hub.config.fast_drop:
+            jobs = [(src_path, _suggest_for_file(src_path)) for src_path in resolved_paths]
+
+            def _fast_work(progress: Callable[[str], None]) -> tuple[int, str]:
+                last = ""
+                for i, (src_path, suggested_path) in enumerate(jobs, 1):
+                    progress(f"Ingesting {i}/{len(jobs)}: {src_path.name}…")
+                    asset, _ = self.workspace.ingest_repo_asset(
+                        project_root=project_root,
+                        component_path=comp,
+                        source_file=src_path,
+                        asset_path=suggested_path,
+                    )
+                    last = asset.asset_path
+                return len(jobs), last
+
+            self._run_long_op(
+                _fast_work, _repo_done, busy="Ingesting into repo/…", error_title="Repo Ingest Failed", with_progress=True
+            )
             return
 
         suggested_list = [_suggest_for_file(p) for p in resolved_paths]
@@ -3531,28 +3673,30 @@ class ObolMainWindow(QMainWindow):
             suggested_custom_keys=self._collect_project_custom_keys(),
         )
         if dlg.exec() == SmartIngestDialog.DialogCode.Accepted:
-            count = 0
-            for entry in dlg.get_batch_entries():
-                if not entry.get("source_file"):
-                    continue
-                asset, _ = self.workspace.ingest_repo_asset(
-                    project_root=self.active_project_root,
-                    component_path=self.active_component_path,
-                    source_file=Path(entry["source_file"]),  # type: ignore[arg-type]
-                    asset_path=str(entry["asset_path"]),
-                    author=str(entry["author"]),
-                    source_info=str(entry["source_info"]),
-                    url=str(entry.get("url", "")),
-                    license_info=str(entry["license_info"]),
-                    tags=list(entry["tags"]),  # type: ignore[arg-type]
-                    comment=str(entry["comment"]),
-                    custom=dict(entry.get("custom") or {}),  # type: ignore[arg-type]
-                )
-                self.selected_repo_asset_path = asset.asset_path
-                count += 1
-            self._refresh_component_triad()
-            if count:
-                self.show_status_message(f"✓ Ingested {count} file(s) into repo/")
+            entries = [e for e in dlg.get_batch_entries() if e.get("source_file")]
+
+            def _work(progress: Callable[[str], None]) -> tuple[int, str]:
+                last = ""
+                for i, entry in enumerate(entries, 1):
+                    src = Path(entry["source_file"])  # type: ignore[arg-type]
+                    progress(f"Ingesting {i}/{len(entries)}: {src.name}…")
+                    asset, _ = self.workspace.ingest_repo_asset(
+                        project_root=project_root,
+                        component_path=comp,
+                        source_file=src,
+                        asset_path=str(entry["asset_path"]),
+                        author=str(entry["author"]),
+                        source_info=str(entry["source_info"]),
+                        url=str(entry.get("url", "")),
+                        license_info=str(entry["license_info"]),
+                        tags=list(entry["tags"]),  # type: ignore[arg-type]
+                        comment=str(entry["comment"]),
+                        custom=dict(entry.get("custom") or {}),  # type: ignore[arg-type]
+                    )
+                    last = asset.asset_path
+                return len(entries), last
+
+            self._run_long_op(_work, _repo_done, busy="Ingesting into repo/…", error_title="Repo Ingest Failed", with_progress=True)
 
     def _action_publish_deliverable(self) -> None:
         if not self.active_project_root or not self.active_component_path:
@@ -3615,17 +3759,26 @@ class ObolMainWindow(QMainWindow):
             if not source_files:
                 return
             deliv_path = self.workspace.normalize_deliverable_name(default_deliverable)
-            bundle = self.workspace.publish_version(
-                project_root=self.active_project_root,
-                component_path=self.active_component_path,
-                source_files=source_files,
-                source_working_version=default_working_version,
-                deliverable_name=deliv_path,
-                target_version=default_target_version,
+            project_root, comp = self.active_project_root, self.active_component_path
+
+            def _fast_done(bundle: Any) -> None:
+                self.selected_deliverable_path = deliv_path
+                self._refresh_component_triad()
+                self.show_status_message(f"✓ Published {deliv_path}/{bundle.version_label}")
+
+            self._run_long_op(
+                lambda: self.workspace.publish_version(
+                    project_root=project_root,
+                    component_path=comp,
+                    source_files=source_files,
+                    source_working_version=default_working_version,
+                    deliverable_name=deliv_path,
+                    target_version=default_target_version,
+                ),
+                _fast_done,
+                busy=f"Publishing {len(source_files)} file(s) to {deliv_path}/…",
+                error_title="Publish Failed",
             )
-            self.selected_deliverable_path = deliv_path
-            self._refresh_component_triad()
-            self.show_status_message(f"✓ Published {deliv_path}/{bundle.version_label}")
             return
 
         working_vers = [w.version for w in self.active_snapshot.working_versions]
@@ -3649,20 +3802,29 @@ class ObolMainWindow(QMainWindow):
         if dlg.exec() == PublishDeliverableDialog.DialogCode.Accepted:
             vals = dlg.get_values()
             deliv_name = str(vals["deliverable_name"])
-            bundle = self.workspace.publish_version(
-                project_root=self.active_project_root,
-                component_path=self.active_component_path,
-                source_working_version=int(vals["source_working_version"]),
-                comment=str(vals["comment"]),
-                tags=list(vals["tags"]),  # type: ignore[arg-type]
-                deliverable_name=deliv_name,
-                publish_items=list(vals["publish_items"]),  # type: ignore[arg-type]
-                target_version=vals["target_version"],  # type: ignore[arg-type]
-                keep_original_names=bool(vals["keep_original_names"]),
+            project_root, comp = self.active_project_root, self.active_component_path
+
+            def _done(bundle: Any) -> None:
+                self.selected_deliverable_path = deliv_name
+                self._refresh_component_triad()
+                self.show_status_message(f"✓ Published {deliv_name}/{bundle.version_label}")
+
+            self._run_long_op(
+                lambda: self.workspace.publish_version(
+                    project_root=project_root,
+                    component_path=comp,
+                    source_working_version=int(vals["source_working_version"]),
+                    comment=str(vals["comment"]),
+                    tags=list(vals["tags"]),  # type: ignore[arg-type]
+                    deliverable_name=deliv_name,
+                    publish_items=list(vals["publish_items"]),  # type: ignore[arg-type]
+                    target_version=vals["target_version"],  # type: ignore[arg-type]
+                    keep_original_names=bool(vals["keep_original_names"]),
+                ),
+                _done,
+                busy=f"Publishing to {deliv_name}/…",
+                error_title="Publish Failed",
             )
-            self.selected_deliverable_path = deliv_name
-            self._refresh_component_triad()
-            self.show_status_message(f"✓ Published {deliv_name}/{bundle.version_label}")
 
     def _action_open_publish_export_folder(self) -> None:
         if not self.active_project_root or not self.active_component_path:
@@ -3703,11 +3865,7 @@ class ObolMainWindow(QMainWindow):
             deliverable_name=deliv,
         )
         if bundle is None:
-            QMessageBox.information(
-                self,
-                "Sync Published Folder",
-                f"No new exported files found in published/{deliv}/.",
-            )
+            self.show_status_message(f"⚠ No new exported files found in published/{deliv}/", level="warning")
             return
         self._refresh_component_triad()
         self.show_status_message(f"✓ Synced published/{deliv}/{bundle.version_label}/")
@@ -3941,9 +4099,7 @@ class ObolMainWindow(QMainWindow):
         active, live_targets, offline_targets = self._cached_dcc_targets
         pinned_key = self.hub.config.pinned_dcc_target.strip()
 
-        # Populate Target DCC dropdown
-        self.dcc_target_combo.blockSignals(True)
-        self.dcc_target_combo.clear()
+        # Populate Target DCC dropdown (only when its entries actually changed, never while it is open)
         if active is not None and not active.is_pinned and active.status.live:
             auto_lbl = f"Auto → {active.target.display_name} ● ({active.status.mode_badge})"
         elif active is not None and not active.is_pinned and active.status.can_send_offline:
@@ -3953,32 +4109,43 @@ class ObolMainWindow(QMainWindow):
             auto_lbl = f"Auto → {first_live.target.display_name} ● ({first_live.status.mode_badge})"
         else:
             auto_lbl = "Auto (No Live DCC)"
-        self.dcc_target_combo.addItem(auto_lbl, "")
+        target_entries: list[tuple[str, str]] = [(auto_lbl, "")]
+        target_entries += [(f"{rt.target.display_name} ● ({rt.status.mode_badge})", rt.target.key) for rt in live_targets]
+        target_entries += [(f"{rt.target.display_name} ({rt.status.mode_badge})", rt.target.key) for rt in offline_targets]
+        current_entries = [
+            (self.dcc_target_combo.itemText(i), str(self.dcc_target_combo.itemData(i) or ""))
+            for i in range(self.dcc_target_combo.count())
+        ]
+        popup_open = self.dcc_target_combo.view().isVisible() or self.dcc_mode_combo.view().isVisible()
+        if target_entries != current_entries and not popup_open:
+            self.dcc_target_combo.blockSignals(True)
+            self.dcc_target_combo.clear()
+            for lbl, key in target_entries:
+                self.dcc_target_combo.addItem(lbl, key)
+            sel_target_idx = 0
+            if pinned_key:
+                found_idx = self.dcc_target_combo.findData(pinned_key)
+                if found_idx >= 0:
+                    sel_target_idx = found_idx
+            self.dcc_target_combo.setCurrentIndex(sel_target_idx)
+            self.dcc_target_combo.blockSignals(False)
 
-        for rt in live_targets:
-            self.dcc_target_combo.addItem(
-                f"{rt.target.display_name} ● ({rt.status.mode_badge})",
-                rt.target.key,
-            )
-        for rt in offline_targets:
-            self.dcc_target_combo.addItem(
-                f"{rt.target.display_name} ({rt.status.mode_badge})",
-                rt.target.key,
-            )
-
-        sel_target_idx = 0
-        if pinned_key:
-            found_idx = self.dcc_target_combo.findData(pinned_key)
-            if found_idx >= 0:
-                sel_target_idx = found_idx
-        self.dcc_target_combo.setCurrentIndex(sel_target_idx)
-        self.dcc_target_combo.blockSignals(False)
-
-        # Populate Mode dropdown for active target
+        # Populate Mode dropdown for active target (only when the target or its modes changed)
         prev_mode_id = str(self.dcc_mode_combo.currentData() or "")
+        mode_entries: list[tuple[str, str]] = (
+            [(m.label, m.id) for m in active.target.get_modes()] if active is not None else [("— No active DCC —", "")]
+        )
+        current_modes = [
+            (self.dcc_mode_combo.itemText(i), str(self.dcc_mode_combo.itemData(i) or ""))
+            for i in range(self.dcc_mode_combo.count())
+        ]
+        active_key = active.target.key if active is not None else ""
+        modes_unchanged = popup_open or (mode_entries == current_modes and self._last_dcc_target_key == active_key)
         self.dcc_mode_combo.blockSignals(True)
-        self.dcc_mode_combo.clear()
-        if active is not None:
+        if modes_unchanged:
+            self.dcc_mode_combo.setEnabled(active is not None)
+        elif active is not None:
+            self.dcc_mode_combo.clear()
             modes = active.target.get_modes()
             same_target = self._last_dcc_target_key == active.target.key
             desired_mode_id = (
@@ -3995,6 +4162,7 @@ class ObolMainWindow(QMainWindow):
             self.dcc_mode_combo.setEnabled(True)
         else:
             self._last_dcc_target_key = ""
+            self.dcc_mode_combo.clear()
             self.dcc_mode_combo.addItem("— No active DCC —", "")
             self.dcc_mode_combo.setEnabled(False)
         self.dcc_mode_combo.blockSignals(False)
@@ -4322,7 +4490,25 @@ class ObolMainWindow(QMainWindow):
 
         self.resolve_project_banner.setVisible(True)
         link = snap.resolve_link
-        rst = state if state is not None else self.resolve_bridge.get_state()
+        if state is None:
+            # Never query Resolve on the UI thread: use the last polled state and ask for a fresh one.
+            state = self._last_resolve_state
+            self._request_dcc_status_refresh()
+            if self._last_resolve_state is not None and self._last_resolve_state is not state:
+                return  # a synchronous (offscreen) poll already re-rendered the banner
+        rst = state if state is not None else ResolveSessionState()
+        sig = (
+            snap.component_path,
+            link.project_name if link else "",
+            link.database_name if link else "",
+            link.folder_path if link else "",
+            bool(rst.connected),
+            rst.project_name,
+            rst.timeline_name,
+        )
+        if sig == getattr(self, "_resolve_banner_sig", None):
+            return
+        self._resolve_banner_sig = sig
 
         if link and link.project_name:
             loc_parts = [p for p in (link.database_name, link.folder_path) if p]
@@ -4393,13 +4579,14 @@ class ObolMainWindow(QMainWindow):
 
         if self.resolve_bridge.is_connected():
             try:
-                res = self.resolve_bridge.open_project(
-                    link.project_name,
-                    database_name=link.database_name,
-                    database_type=link.database_type,
-                    folder_path=link.folder_path,
-                    create_if_missing=False,
-                )
+                with busy_cursor():
+                    res = self.resolve_bridge.open_project(
+                        link.project_name,
+                        database_name=link.database_name,
+                        database_type=link.database_type,
+                        folder_path=link.folder_path,
+                        create_if_missing=False,
+                    )
             except Exception as exc:
                 QMessageBox.warning(self, "Open in Resolve", str(exc))
                 return
@@ -4433,31 +4620,42 @@ class ObolMainWindow(QMainWindow):
                 box.addButton(QMessageBox.StandardButton.Cancel)
                 box.exec()
                 clicked = box.clickedButton()
-                try:
-                    if btn_import is not None and clicked == btn_import:
-                        self.resolve_bridge.import_project_drp(
-                            latest_drp,
+                bridge = self.resolve_bridge
+                if btn_import is not None and clicked == btn_import:
+                    drp = latest_drp
+                    self._run_long_op(
+                        lambda: bridge.import_project_drp(
+                            drp,
                             link.project_name,
                             database_name=link.database_name,
                             database_type=link.database_type,
                             folder_path=link.folder_path,
                             open_after=True,
-                        )
-                        self._refresh_resolve_project_banner()
-                        self.show_status_message(f"✓ Imported latest .drp and opened '{link.project_name}' in Resolve")
-                    elif clicked == btn_create:
-                        self.resolve_bridge.create_project(
+                        ),
+                        lambda _r: (
+                            self._refresh_resolve_project_banner(),
+                            self.show_status_message(f"✓ Imported latest .drp and opened '{link.project_name}' in Resolve"),
+                        ),
+                        busy=f"Importing .drp into Resolve as '{link.project_name}'…",
+                        error_title="Open in Resolve Failed",
+                    )
+                elif clicked == btn_create:
+                    self._run_long_op(
+                        lambda: bridge.create_project(
                             link.project_name,
                             database_name=link.database_name,
                             database_type=link.database_type,
                             folder_path=link.folder_path,
-                        )
-                        self._refresh_resolve_project_banner()
-                        self.show_status_message(f"✓ Created & opened '{link.project_name}' in DaVinci Resolve")
-                    elif clicked == btn_relink:
-                        self._action_link_resolve_project()
-                except Exception as exc:
-                    QMessageBox.warning(self, "Open in Resolve Failed", str(exc))
+                        ),
+                        lambda _r: (
+                            self._refresh_resolve_project_banner(),
+                            self.show_status_message(f"✓ Created & opened '{link.project_name}' in DaVinci Resolve"),
+                        ),
+                        busy=f"Creating Resolve project '{link.project_name}'…",
+                        error_title="Open in Resolve Failed",
+                    )
+                elif clicked == btn_relink:
+                    self._action_link_resolve_project()
                 return
 
             # Connected but neither opened nor missing: don't launch a second Resolve instance.
@@ -4537,8 +4735,11 @@ class ObolMainWindow(QMainWindow):
 
         proj_label = rst.project_name or (link.project_name if link else "Resolve")
         tmp_drp = self.resolve_bridge.tmp_dir / f"{self.active_component_path.split('/')[-1]}_snapshot.drp"
-        try:
-            self.resolve_bridge.export_project_drp(tmp_drp, with_stills_and_luts=True, save_first=True)
+        project_root, comp = self.active_project_root, self.active_component_path
+        bridge = self.resolve_bridge
+
+        def _work() -> Any:
+            bridge.export_project_drp(tmp_drp, with_stills_and_luts=True, save_first=True)
             if not tmp_drp.is_file():
                 raise RuntimeError("Resolve did not write the .drp snapshot file.")
             custom_meta = {
@@ -4549,8 +4750,8 @@ class ObolMainWindow(QMainWindow):
             }
             custom_meta = {k: v for k, v in custom_meta.items() if v}
             bundle = self.workspace.ingest_working_files(
-                project_root=self.active_project_root,
-                component_path=self.active_component_path,
+                project_root=project_root,
+                component_path=comp,
                 source_paths=[tmp_drp],
                 comment=f"Resolve .drp snapshot ({proj_label})",
                 copy_mode="move",
@@ -4560,8 +4761,8 @@ class ObolMainWindow(QMainWindow):
                 from obol.core.models import ResolveProjectLink
 
                 self.workspace.set_resolve_link(
-                    self.active_project_root,
-                    self.active_component_path,
+                    project_root,
+                    comp,
                     ResolveProjectLink(
                         project_name=rst.project_name,
                         database_name=rst.database_name,
@@ -4569,10 +4770,15 @@ class ObolMainWindow(QMainWindow):
                         folder_path=rst.folder_path,
                     ),
                 )
+            return bundle
+
+        def _done(bundle: Any) -> None:
             self._refresh_component_triad()
             self.show_status_message(f"✓ Saved Resolve .drp snapshot → working/{bundle.version_label}")
-        except Exception as exc:
-            QMessageBox.warning(self, "Snapshot .drp Failed", str(exc))
+
+        self._run_long_op(
+            _work, _done, busy=f"Exporting .drp snapshot of '{proj_label}' from Resolve…", error_title="Snapshot .drp Failed"
+        )
 
     def _action_restore_resolve_snapshot(self, version: int) -> None:
         if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
@@ -4770,36 +4976,58 @@ class ObolMainWindow(QMainWindow):
         )
         target_rpp = Path(prep["primary_file"])
         ver_dir = Path(prep["version_dir"])
-        try:
-            save_res = self.reaper_bridge.save_project_as(target_rpp, ensure_open=True)
-            if not target_rpp.is_file():
-                raise FileNotFoundError(f"REAPER did not write target file: {target_rpp}")
-        except Exception as exc:
-            if ver_dir.is_dir() and not any(ver_dir.iterdir()):
-                ver_dir.rmdir()
+        bridge = self.reaper_bridge
+        result_holder: list[VersionBundle] = []
+
+        def _work() -> tuple[Any, VersionBundle]:
+            try:
+                save_res = bridge.save_project_as(target_rpp, ensure_open=True)
+                if not target_rpp.is_file():
+                    raise FileNotFoundError(f"REAPER did not write target file: {target_rpp}")
+            except Exception:
+                if ver_dir.is_dir() and not any(ver_dir.iterdir()):
+                    ver_dir.rmdir()
+                raise
+            bundle = self.workspace.register_saved_working_version(
+                target_proot,
+                target_comp,
+                version=int(prep["version"]),
+                primary_file=target_rpp,
+                parent_version=int(prep["parent_version"]),
+                comment=comment or f"Increment saved from REAPER ({prep['version_label']})",
+            )
+            return save_res, bundle
+
+        def _done(res: tuple[Any, VersionBundle]) -> None:
+            save_res, bundle = res
+            result_holder.append(bundle)
+            self._refresh_component_triad()
+            if save_res.get("reloaded") or not save_res.get("switched_in_place", True):
+                ver_txt = str(save_res.get("reaper_version") or st.reaper_version or "").strip()
+                ver_label = f"REAPER {ver_txt}" if ver_txt else "this REAPER version"
+                self.show_status_message(
+                    f"✓ Increment saved {target_comp}/working/{bundle.version_label} "
+                    f"(reloaded — {ver_label} lacks in-place Save As; upgrade to REAPER 7.34+)"
+                )
+            else:
+                self.show_status_message(f"✓ Increment saved REAPER session as {target_comp}/working/{bundle.version_label}")
+
+        def _error(exc: Exception) -> None:
+            self.show_status_message(f"✗ Increment Save Failed: {exc}", level="error")
             if not silent:
                 QMessageBox.warning(self, "Increment Save Failed", str(exc))
-            return None
 
-        bundle = self.workspace.register_saved_working_version(
-            target_proot,
-            target_comp,
-            version=int(prep["version"]),
-            primary_file=target_rpp,
-            parent_version=int(prep["parent_version"]),
-            comment=comment or f"Increment saved from REAPER ({prep['version_label']})",
+        run_with_busy_state(
+            self,
+            _work,
+            on_success=_done,
+            on_error=_error,
+            disable_widgets=[self.central_stack],
+            busy_message=f"Saving REAPER session as {prep['version_label']}…",
+            status_callback=self.show_status_message,
         )
-        self._refresh_component_triad()
-        if save_res.get("reloaded") or not save_res.get("switched_in_place", True):
-            ver_txt = str(save_res.get("reaper_version") or st.reaper_version or "").strip()
-            ver_label = f"REAPER {ver_txt}" if ver_txt else "this REAPER version"
-            self.show_status_message(
-                f"✓ Increment saved {target_comp}/working/{bundle.version_label} "
-                f"(reloaded — {ver_label} lacks in-place Save As; upgrade to REAPER 7.34+)"
-            )
-        else:
-            self.show_status_message(f"✓ Increment saved REAPER session as {target_comp}/working/{bundle.version_label}")
-        return bundle
+        # Offscreen/tests run synchronously and get the bundle back; on desktop the result arrives via _done.
+        return result_holder[0] if result_holder else None
 
     def _action_collect_external_media(self) -> None:
         if not self.active_project_root or not self.active_component_path:
@@ -4812,11 +5040,7 @@ class ObolMainWindow(QMainWindow):
             self.active_project_root, self.active_component_path, working_version=ver
         )
         if not externals:
-            QMessageBox.information(
-                self,
-                f"{dcc_lbl} Dependency Audit",
-                f"All media files in the {ext_lbl} are already inside repo/!",
-            )
+            self.show_status_message(f"✓ {dcc_lbl}: all media in the {ext_lbl} is already inside repo/")
             return
         msg = "\n".join(f"• {d.raw_reference} → repo/{d.suggested_category}/{d.suggested_asset_name}/v001/" for d in externals)
         ans = QMessageBox.question(
@@ -4825,11 +5049,18 @@ class ObolMainWindow(QMainWindow):
             f"Found {len(externals)} external reference(s) outside repo/:\n\n{msg}\n\nIngest all into repo/ and relink {ext_lbl}?",
         )
         if ans == QMessageBox.StandardButton.Yes:
-            collected = self.workspace.collect_external_dependencies(
-                self.active_project_root, self.active_component_path, working_version=ver
+            project_root, comp = self.active_project_root, self.active_component_path
+
+            def _done(collected: Any) -> None:
+                self._refresh_component_triad()
+                self.show_status_message(f"✓ Collected {len(collected)} media file(s) into repo/")
+
+            self._run_long_op(
+                lambda: self.workspace.collect_external_dependencies(project_root, comp, working_version=ver),
+                _done,
+                busy=f"Collecting {len(externals)} external media file(s) into repo/…",
+                error_title="Collect Media Failed",
             )
-            self._refresh_component_triad()
-            self.show_status_message(f"✓ Collected {len(collected)} media file(s) into repo/")
 
     def _selected_item_folder(self) -> Optional[Path]:
         if not self.active_project_root or not self.active_component_path:
@@ -5464,6 +5695,7 @@ class ObolMainWindow(QMainWindow):
             allow_resolve_studio_api=(QApplication.platformName() != "offscreen"),
         )
         dlg.exec()
+        self._reports_cache = None  # integrations may have changed: re-probe on the next poll
         self.refresh_all()
 
     def open_reaper_integration_dialog(self) -> None:
@@ -5514,9 +5746,62 @@ class ObolMainWindow(QMainWindow):
     def open_credits_dialog(self) -> None:
         if not self.active_project_root:
             return
-        rows = self.workspace.generate_credits_report(self.active_project_root)
-        dlg = CreditsReportDialog(self, self.active_project_name, rows)
-        dlg.exec()
+        project_root, project_name = self.active_project_root, self.active_project_name
+
+        def _show(rows: Any) -> None:
+            CreditsReportDialog(self, project_name, rows).exec()
+
+        self._run_long_op(
+            lambda: self.workspace.generate_credits_report(project_root),
+            _show,
+            busy="Building credits report…",
+            error_title="Credits Report Failed",
+        )
+
+
+def install_gui_excepthook(hub_dir: Optional[Path] = None) -> None:
+    """Shows unhandled exceptions in a dialog (with copyable traceback) instead of failing silently.
+
+    Under pythonw there is no console, so without this a failing slot just looks like a dead button.
+    The traceback is also appended to `<hub>/logs/gui_errors.log`.
+    """
+    import traceback
+
+    log_path = (hub_dir / "logs" / "gui_errors.log") if hub_dir else None
+    showing: list[bool] = [False]
+
+    def _hook(exc_type: type[BaseException], exc: BaseException, tb: Any) -> None:
+        text = "".join(traceback.format_exception(exc_type, exc, tb))
+        sys.__stderr__ and sys.__stderr__.write(text)  # type: ignore[func-returns-value]
+        if log_path is not None:
+            try:
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n{text}\n")
+            except OSError:
+                pass
+        if issubclass(exc_type, KeyboardInterrupt) or showing[0]:
+            return
+        app = QApplication.instance()
+        if app is None or app.platformName() == "offscreen":
+            return
+        showing[0] = True
+        try:
+            QApplication.restoreOverrideCursor()
+            box = QMessageBox(QApplication.activeWindow())
+            box.setIcon(QMessageBox.Icon.Critical)
+            box.setWindowTitle("Obol — Unexpected Error")
+            box.setText(f"{exc_type.__name__}: {exc}")
+            box.setInformativeText(
+                "The action did not complete. Your files are unchanged unless the status bar says otherwise."
+                + (f"\n\nDetails were saved to:\n{log_path}" if log_path else "")
+            )
+            box.setDetailedText(text)
+            box.exec()
+        finally:
+            showing[0] = False
+
+    sys.excepthook = _hook
 
 
 def launch_gui(
@@ -5535,5 +5820,6 @@ def launch_gui(
         initial_project=initial_project,
         initial_component=initial_component,
     )
+    install_gui_excepthook(getattr(win.hub, "hub_dir", None))
     win.show()
     return app.exec()

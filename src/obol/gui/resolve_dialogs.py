@@ -44,6 +44,7 @@ from obol.gui.components import (
     DialogFooter,
     confirm_destructive_action,
     repolish,
+    cached_importable_assets,
     run_with_busy_state,
 )
 from obol.gui.theme import apply_studio_dark_theme
@@ -240,9 +241,8 @@ class ResolveImportDialog(QDialog):
 
         scope = str(self.scope_combo.currentData() or "all")
         needle = self.search_edit.text().strip().lower()
-        items = self.workspace.list_importable_assets(
-            proot,
-            current_component=(self._init_component if scope == "repo" else ""),
+        items = cached_importable_assets(
+            self, self.workspace, proot, (self._init_component if scope == "repo" else "")
         )
         for entry in items:
             if scope == "repo" and entry["scope"] != "repo":

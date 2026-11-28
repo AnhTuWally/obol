@@ -623,7 +623,7 @@ class TestResolveIntegration(unittest.TestCase):
         d_setup.close()
 
         win = ObolMainWindow(hub=self.hub, initial_project="gui_dvr", initial_component="finish")
-        self.assertIn("Resolve:", win.resolve_status_pill.text())
+        self.assertIn("Resolve:", win.dcc_state_text["resolve"])
         self.assertIn("Resolve", win.dcc_export_btn.text())
         self.assertFalse(win.resolve_project_banner.isHidden())
         self.assertEqual(win.working_vup_btn.text(), "Snapshot .drp")

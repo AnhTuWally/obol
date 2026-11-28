@@ -635,6 +635,10 @@ QLabel#ErrorText {{
     font-size: 11px;
     font-weight: 600;
 }}
+QLabel#InfoText {{
+    color: {TEXT_SECONDARY};
+    font-size: 11px;
+}}
 QLabel#FeedbackSuccess {{
     background-color: {SUCCESS_BG};
     color: {SUCCESS_TEXT};

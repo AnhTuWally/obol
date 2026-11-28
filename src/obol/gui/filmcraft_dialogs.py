@@ -42,6 +42,7 @@ from obol.gui.components import (
     DCCAssetBrowserWidget,
     DialogFooter,
     repolish,
+    cached_importable_assets,
     run_with_busy_state,
 )
 from obol.gui.icons import get_icon
@@ -274,9 +275,8 @@ class FilmCraftImportDialog(QDialog):
 
         scope = str(self.scope_combo.currentData() or "all")
         needle = self.search_edit.text().strip().lower()
-        items = self.workspace.list_importable_assets(
-            proot,
-            current_component=(self._init_component if scope == "repo" else ""),
+        items = cached_importable_assets(
+            self, self.workspace, proot, (self._init_component if scope == "repo" else "")
         )
         for entry in items:
             if scope == "repo" and entry["scope"] != "repo":
@@ -763,13 +763,21 @@ class FilmCraftExportPublishDialog(QDialog):
         _repolish(self.bridge_pill)
 
     def _load_presets(self) -> None:
+        """Lists FilmCraft export presets via the CLI on a worker thread (it spawns a subprocess)."""
         self._presets = []
         if not self.bridge.resolve_cli_executable():
             return
-        try:
-            self._presets = self.bridge.list_export_presets()
-        except Exception:
-            self._presets = []
+        run_with_busy_state(
+            self,
+            self.bridge.list_export_presets,
+            on_success=self._apply_presets,
+            on_error=lambda exc: self.preset_combo.setToolTip(f"Could not list FilmCraft presets: {exc}"),
+            disable_widgets=[self.preset_combo],
+        )
+
+    def _apply_presets(self, presets: Any) -> None:
+        self._presets = list(presets or [])
+        self.preset_combo.setToolTip("")
         for p in self._presets:
             name = str(p.get("name") or "").strip()
             if not name:
@@ -868,8 +876,12 @@ class FilmCraftExportPublishDialog(QDialog):
         self.output_name_edit.setPlaceholderText(f"Default: {dname}_v{next_v:03d}")
 
     def _reload_sequences(self) -> None:
+        """Lists sequences via the live bridge or CLI on a worker thread; stale results are discarded."""
         self.sequence_combo.clear()
         self.sequence_combo.addItem("(Active Sequence)", None)
+        self.sequence_combo.setToolTip("")
+        self._seq_generation = getattr(self, "_seq_generation", 0) + 1
+        generation = self._seq_generation
         _, _, _, _, fcproj_path = self._current_target()
         use_live = self.bridge.is_live_bridge_listening()
         proj_arg = None if use_live else fcproj_path
@@ -877,15 +889,27 @@ class FilmCraftExportPublishDialog(QDialog):
             return
         if not self.bridge.resolve_cli_executable():
             return
-        try:
-            seqs = self.bridge.list_sequences(project_path=proj_arg, use_bridge=use_live)
-            for s in seqs:
+
+        def _apply(seqs: Any) -> None:
+            if generation != self._seq_generation:
+                return
+            for s in seqs or []:
                 sid = s.get("id")
                 sname = str(s.get("name") or f"Sequence {sid}")
                 suffix = " (active)" if s.get("active") else ""
                 self.sequence_combo.addItem(f"{sname}{suffix}", sid)
-        except Exception:
-            pass
+
+        def _error(exc: Exception) -> None:
+            if generation == self._seq_generation:
+                self.sequence_combo.setToolTip(f"Could not list sequences: {exc}")
+
+        run_with_busy_state(
+            self,
+            lambda: self.bridge.list_sequences(project_path=proj_arg, use_bridge=use_live),
+            on_success=_apply,
+            on_error=_error,
+            disable_widgets=[self.refresh_seq_btn],
+        )
 
     @staticmethod
     def _extension_for_format(fmt: str) -> str:

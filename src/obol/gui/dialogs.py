@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 from typing import Any, Optional
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QBrush, QColor, QDesktopServices, QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -55,9 +55,11 @@ from obol.gui.components import (
     DialogFooter,
     InlineStatusBanner,
     attach_search_icon,
+    busy_cursor,
     confirm_destructive_action,
     open_folder_in_os,
     run_with_busy_state,
+    show_inline_validation,
 )
 from obol.gui.drop_widgets import DropTableWidget, extract_local_drop_paths
 from obol.gui.icons import get_icon
@@ -364,11 +366,11 @@ class SmartIngestDialog(QDialog):
     def _validate_and_accept(self) -> None:
         if not self.is_batch:
             if not self.name_edit.text().strip():
-                QMessageBox.warning(self, "Validation", "Name is required.")
+                show_inline_validation(self, "Name is required.")
                 self.name_edit.setFocus()
                 return
             if self.source_file is None or not self.source_file.exists():
-                QMessageBox.warning(self, "Validation", "Please browse or drop a source file to ingest.")
+                show_inline_validation(self, "Please browse or drop a source file to ingest.")
                 return
         self.accept()
 
@@ -573,6 +575,8 @@ class NewProjectWizardDialog(QDialog):
         create_btn = QPushButton("Create Project")
         create_btn.setObjectName("PrimaryButton")
         create_btn.clicked.connect(self._create_project)
+        self._create_btn = create_btn
+        self._cancel_btn = cancel_btn
         main_layout.addWidget(DialogFooter(self, cancel_button=cancel_btn, primary_button=create_btn))
 
         self._active_components: list[str] = []
@@ -774,7 +778,7 @@ class NewProjectWizardDialog(QDialog):
     def _create_project(self) -> None:
         pname = self.name_edit.text().strip()
         if not pname:
-            QMessageBox.warning(self, "Validation", "Project name is required.")
+            show_inline_validation(self, "Project name is required.")
             return
         parent_dir = Path(self.root_dir_edit.text().strip())
         target_dir = parent_dir / pname
@@ -791,18 +795,39 @@ class NewProjectWizardDialog(QDialog):
         if self.remember_root_chk.isChecked():
             self.hub.set_client_root(parent_dir)
         pcode = self.code_edit.text().strip() or None
-        self.workspace.init_project(
-            name=pname,
-            root_path=target_dir,
-            project_template=self.proj_tpl_combo.currentText(),
-            code=pcode,
-            custom_components=self._active_components,
-            component_task_overrides=dict(self._comp_task_overrides),
-            component_seed_overrides=dict(self._comp_seed_overrides),
+        tpl = self.proj_tpl_combo.currentText()
+        comps = list(self._active_components)
+        task_over = dict(self._comp_task_overrides)
+        seed_over = dict(self._comp_seed_overrides)
+
+        def _work() -> None:
+            self.workspace.init_project(
+                name=pname,
+                root_path=target_dir,
+                project_template=tpl,
+                code=pcode,
+                custom_components=comps,
+                component_task_overrides=task_over,
+                component_seed_overrides=seed_over,
+            )
+
+        def _done(_res: object) -> None:
+            self.hub.set_last_active_project(pname)
+            self.created_project_name = pname
+            self.accept()
+
+        def _error(exc: Exception) -> None:
+            show_inline_validation(self, f"Could not create project: {exc}")
+
+        run_with_busy_state(
+            self,
+            _work,
+            on_success=_done,
+            on_error=_error,
+            disable_widgets=[self._create_btn, self._cancel_btn],
+            busy_message=f"Creating project '{pname}'…",
+            status_callback=lambda msg: show_inline_validation(self, msg, "info"),
         )
-        self.hub.set_last_active_project(pname)
-        self.created_project_name = pname
-        self.accept()
 
 
 class AddComponentDialog(QDialog):
@@ -987,7 +1012,7 @@ class AddComponentDialog(QDialog):
     def _validate_and_accept(self) -> None:
         cleaned = self.path_edit.text().strip().strip("/")
         if not cleaned:
-            QMessageBox.warning(self, "Validation", "Component path is required (e.g. 'audio' or 'song_1/mixing').")
+            show_inline_validation(self, "Component path is required (e.g. 'audio' or 'song_1/mixing').")
             self.path_edit.setFocus()
             return
         self.accept()
@@ -1307,7 +1332,12 @@ class ProjectAndVaultManagerDialog(QDialog):
         self.search_edit.setPlaceholderText("Filter projects by name, code, template, or path…")
         self.search_edit.setClearButtonEnabled(True)
         attach_search_icon(self.search_edit)
-        self.search_edit.textChanged.connect(lambda _txt: self._refresh_view())
+        # Debounced: each refresh scans project folders (and the vault when online)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(250)
+        self._search_timer.timeout.connect(lambda: self._refresh_view())
+        self.search_edit.textChanged.connect(lambda _txt: self._search_timer.start())
         top_controls.addWidget(self.search_edit, 1)
         layout.addLayout(top_controls)
 
@@ -1527,7 +1557,11 @@ class ProjectAndVaultManagerDialog(QDialog):
             str(self.hub.get_client_root()),
         )
         if folder:
-            entry = self.hub.register_project(Path(folder))
+            try:
+                entry = self.hub.register_project(Path(folder))
+            except Exception as exc:
+                self.feedback_banner.set_feedback(f"Could not register folder: {exc}", "err")
+                return
             if not entry.archived:
                 self.hub.set_last_active_project(entry.name)
             self.selected_project_name = entry.name
@@ -1570,7 +1604,12 @@ class ProjectAndVaultManagerDialog(QDialog):
             if not p:
                 self.feedback_banner.set_feedback("Enter or browse to a folder / SMB path to connect.", "warn")
                 return
-            self.hub.connect_vault(Path(p))
+            try:
+                with busy_cursor():
+                    self.hub.connect_vault(Path(p))
+            except Exception as exc:
+                self.feedback_banner.set_feedback(f"Could not connect vault: {exc}", "err")
+                return
             self.feedback_banner.set_feedback(f"✓ Connected Server Vault: {p}", "ok")
         self._refresh_view()
 
@@ -1815,16 +1854,29 @@ class ProjectAndVaultManagerDialog(QDialog):
         clicked = box.clickedButton()
         delete_vault = bool(vault_chk and vault_chk.isChecked())
         if clicked is unreg_btn:
-            self.hub.delete_project(entry.name, delete_files=False, delete_vault_files=delete_vault)
+            delete_files = False
         elif clicked is wipe_btn:
-            self.hub.delete_project(entry.name, delete_files=True, delete_vault_files=delete_vault)
+            delete_files = True
         else:
             return
+        proj_name = entry.name
 
-        if self.selected_project_name == entry.name:
-            self.selected_project_name = None
-        self._refresh_view()
-        self.feedback_banner.set_feedback(f"Deleted project '{entry.name}'", "info")
+        def _done(_res: object) -> None:
+            if self.selected_project_name == proj_name:
+                self.selected_project_name = None
+            self._refresh_view()
+            verb = "Deleted" if delete_files else "Unregistered"
+            self.feedback_banner.set_feedback(f"{verb} project '{proj_name}'", "info")
+
+        run_with_busy_state(
+            self,
+            lambda: self.hub.delete_project(proj_name, delete_files=delete_files, delete_vault_files=delete_vault),
+            on_success=_done,
+            on_error=lambda exc: self.feedback_banner.set_feedback(f"Delete failed: {exc}", "err"),
+            disable_widgets=[self.table],
+            busy_message=f"{'Deleting' if delete_files else 'Unregistering'} '{proj_name}'…",
+            status_callback=lambda msg: self.feedback_banner.set_feedback(msg, "info"),
+        )
 
     def _push_proj(self, name: str, evict: bool) -> None:
         run_with_busy_state(
@@ -2994,6 +3046,8 @@ class TemplateManagerDialog(QDialog):
     def _save_project_template(self) -> None:
         name = self.pt_name_edit.text().strip()
         if not name:
+            self.feedback_banner.set_feedback("Enter a template name before saving.", "error")
+            self.pt_name_edit.setFocus()
             return
         shared = [s.strip() for s in self.pt_shared_edit.text().split(",") if s.strip()]
         comps = [line.strip().strip("/") for line in self.pt_comps_edit.toPlainText().splitlines() if line.strip()]
@@ -3056,6 +3110,8 @@ class TemplateManagerDialog(QDialog):
     def _save_task_template(self) -> None:
         name = self.tt_name_edit.text().strip()
         if not name:
+            self.feedback_banner.set_feedback("Enter a template name before saving.", "error")
+            self.tt_name_edit.setFocus()
             return
         routes: dict[str, list[str]] = {}
         for line in self.tt_routes_edit.toPlainText().splitlines():
@@ -3458,7 +3514,7 @@ class PublishDeliverableDialog(QDialog):
 
     def _validate_and_accept(self) -> None:
         if not self._staged_rows:
-            QMessageBox.warning(self, "Validation", "Add at least one deliverable file to publish.")
+            show_inline_validation(self, "Add at least one deliverable file to publish.")
             return
         self.accept()
 
