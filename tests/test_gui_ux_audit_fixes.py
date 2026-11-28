@@ -123,6 +123,13 @@ class TestGuiUxAuditFixes(unittest.TestCase):
         self.assertEqual(dl.count(), 1)
         dl.setCurrentRow(0)
         self.assertEqual(dl.currentRow(), 0)
+        dl.resize(300, 200)
+        dl.item(0).setHidden(True)
+        dl.set_filter_active(True, "snare")
+        dl.grab()  # paintEvent must not raise (regression: used QTreeWidget-only API)
+        dl.clear()
+        dl.set_empty_placeholder("Empty", "Drop files")
+        dl.grab()
         dl.close()
         dl.deleteLater()
 

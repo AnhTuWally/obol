@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from obol.core.hub import ObolHub
-from obol.core.models import VersionBundle
+from obol.core.models import ResolveProjectLink, VersionBundle
 from obol.core.storage import discover_project_components, load_component_snapshot
 from obol.core.workspace import ObolWorkspace
 from obol.gui.components import (
@@ -53,6 +53,7 @@ from obol.plugins.resolve_bridge import (
     detect_resolve_scripts_dir,
 )
 from obol.plugins.resolve_installer import ResolveInstaller
+from obol.plugins.resolve_scripts import RESOLVE_UTILITY_SCRIPTS
 
 
 _repolish = repolish
@@ -1167,10 +1168,12 @@ class ResolveIntegrationDialog(QDialog):
         _repolish(self.status_pill)
 
         self.details_label.setText(
-            f"Installed Utility Scripts: {len(st['scripts_installed'])} / 5\n"
+            f"Installed Utility Scripts: {len(st['scripts_installed'])} / {len(RESOLVE_UTILITY_SCRIPTS)}\n"
             f"Deliver Menu Script: {'Installed' if st['deliver_script_installed'] else 'Not Installed'}\n"
             f"Active Resolve Project: {st['active_project'] or 'None'} | Timeline: {st['active_timeline'] or 'None'}\n\n"
             "Usage inside DaVinci Resolve (Free & Studio):\n"
+            "• Workspace → Scripts → Utility → Obol - Open Linked Project\n"
+            "• Workspace → Scripts → Utility → Obol - Snapshot Working .drp\n"
             "• Workspace → Scripts → Utility → Obol - Load Media into Media Pool\n"
             "• Workspace → Scripts → Utility / Deliver → Obol - Export and Publish\n"
             "• (Optional for Obol GUI → Resolve Free push) Run 'Obol - Live Bridge' inside Resolve."
@@ -1211,6 +1214,441 @@ class ResolveIntegrationDialog(QDialog):
         self.installer.uninstall(scripts_dir=sdir, allow_studio_api=self.bridge.allow_studio_api)
         self._load_status(override_dir=sdir)
         QMessageBox.information(self, "Uninstalled", "Removed Obol DaVinci Resolve scripts.")
+
+
+class ResolveProjectLinkDialog(QDialog):
+    """Link an Obol component to an existing DaVinci Resolve project or create a new one."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget],
+        hub: ObolHub,
+        workspace: ObolWorkspace,
+        bridge: ResolveBridgeClient,
+        project_root: Path,
+        component_path: str,
+    ) -> None:
+        super().__init__(parent)
+        self.hub = hub
+        self.workspace = workspace
+        self.bridge = bridge
+        self.project_root = project_root
+        self.component_path = component_path
+        self.saved_link: Optional[ResolveProjectLink] = None
+        self.unlinked = False
+        self.open_after_save = False
+
+        self.setWindowTitle("Link / Create DaVinci Resolve Project")
+        self.resize(620, 480)
+
+        snap = load_component_snapshot(project_root, component_path)
+        current_link = snap.resolve_link
+        default_name = (
+            current_link.project_name
+            if current_link and current_link.project_name
+            else self.workspace.default_resolve_project_name(project_root, component_path)
+        )
+
+        layout = QVBoxLayout(self)
+
+        hdr = QHBoxLayout()
+        hdr.addWidget(QLabel(f"Obol Component: <b>{component_path}</b>"), 1)
+        self.status_pill = QLabel()
+        hdr.addWidget(self.status_pill)
+        layout.addLayout(hdr)
+
+        info = QLabel(
+            "DaVinci Resolve stores projects in its Project Library database rather than standalone files. "
+            "Link this component to a Resolve project so <b>Open in Resolve</b> always opens the same project "
+            "and <b>Snapshot .drp</b> backs up versioned snapshots into <code>working/vNNN/</code>."
+        )
+        info.setObjectName("MutedText")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        # Quick-pick from live Resolve Project Library
+        lib_box = QFrame()
+        lib_box.setObjectName("PanelCard")
+        lb_layout = QVBoxLayout(lib_box)
+        lb_top = QHBoxLayout()
+        lb_top.addWidget(QLabel("<b>Resolve Project Library</b>"), 1)
+        self.use_active_btn = QPushButton("Use Currently Open Project")
+        self.use_active_btn.clicked.connect(self._on_use_active_project)
+        self.refresh_lib_btn = QPushButton("Refresh")
+        self.refresh_lib_btn.clicked.connect(self._refresh_resolve_library)
+        lb_top.addWidget(self.use_active_btn)
+        lb_top.addWidget(self.refresh_lib_btn)
+        lb_layout.addLayout(lb_top)
+
+        self.library_list = QListWidget()
+        self.library_list.setMaximumHeight(140)
+        self.library_list.itemClicked.connect(self._on_library_item_clicked)
+        self.library_list.itemDoubleClicked.connect(self._on_library_item_double_clicked)
+        lb_layout.addWidget(self.library_list)
+        layout.addWidget(lib_box)
+
+        form = QFormLayout()
+        self.project_name_edit = QLineEdit(default_name)
+        self.project_name_edit.setPlaceholderText("Exact DaVinci Resolve project name")
+        self.database_edit = QLineEdit(current_link.database_name if current_link else "")
+        self.database_edit.setPlaceholderText("(Optional — current Resolve Project Library)")
+        self.database_type_combo = QComboBox()
+        self.database_type_combo.addItem("(Auto)", "")
+        self.database_type_combo.addItem("Disk (Local)", "Disk")
+        self.database_type_combo.addItem("PostgreSQL (Network)", "PostgreSQL")
+        if current_link and current_link.database_type:
+            idx = self.database_type_combo.findData(current_link.database_type)
+            if idx >= 0:
+                self.database_type_combo.setCurrentIndex(idx)
+        self.folder_edit = QLineEdit(current_link.folder_path if current_link else "")
+        self.folder_edit.setPlaceholderText("(Optional — e.g. Obol/MyFilm; blank = root/current folder)")
+        form.addRow("Resolve Project Name:", self.project_name_edit)
+        form.addRow("Project Library (DB):", self.database_edit)
+        form.addRow("Library Type:", self.database_type_combo)
+        form.addRow("Project Manager Folder:", self.folder_edit)
+        layout.addLayout(form)
+
+        # Optional seed template (.drp) when creating a new project
+        self.seed_combo = QComboBox()
+        self.seed_combo.addItem("(Empty new Resolve project)", "")
+        try:
+            for stream in self.hub.template_manager.list_seed_streams(software="resolve", project_root=project_root):
+                ver = stream.resolve_version()
+                if ver and ver.primary_file and Path(ver.primary_file).suffix.lower() == ".drp":
+                    self.seed_combo.addItem(f"Seed: {stream.name} ({ver.version_label})", str(ver.primary_file))
+        except Exception:
+            pass
+        if self.seed_combo.count() > 1:
+            seed_form = QFormLayout()
+            seed_form.addRow("Create from .drp Seed:", self.seed_combo)
+            layout.addLayout(seed_form)
+
+        self.create_if_missing_chk = QCheckBox("Create project in Resolve immediately if it does not exist yet")
+        self.create_if_missing_chk.setChecked(True)
+        layout.addWidget(self.create_if_missing_chk)
+
+        self.open_after_chk = QCheckBox("Open project in DaVinci Resolve after saving link")
+        self.open_after_chk.setChecked(True)
+        layout.addWidget(self.open_after_chk)
+
+        btns = QHBoxLayout()
+        self.unlink_btn = QPushButton("Unlink")
+        self.unlink_btn.setObjectName("DangerButton")
+        self.unlink_btn.setVisible(current_link is not None)
+        self.unlink_btn.clicked.connect(self._on_unlink)
+        btns.addWidget(self.unlink_btn)
+        btns.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        self.save_btn = QPushButton("Link && Open" if self.open_after_chk.isChecked() else "Save Link")
+        self.save_btn.setObjectName("PrimaryButton")
+        self.save_btn.clicked.connect(self._on_save)
+        self.open_after_chk.toggled.connect(
+            lambda checked: self.save_btn.setText("Link && Open" if checked else "Save Link")
+        )
+        btns.addWidget(cancel_btn)
+        btns.addWidget(self.save_btn)
+        layout.addLayout(btns)
+
+        self._active_resolve_state: dict[str, str] = {}
+        self._refresh_resolve_library()
+
+    def _refresh_resolve_library(self) -> None:
+        self.library_list.clear()
+        st = self.bridge.get_state()
+        if not st.connected:
+            self.status_pill.setText("Resolve Offline")
+            self.status_pill.setObjectName("StatusPillOffline")
+            _repolish(self.status_pill)
+            self.use_active_btn.setEnabled(False)
+            self.library_list.addItem("(Resolve is offline — type a project name below to save link)")
+            return
+
+        mode_lbl = "Studio API" if st.mode == "studio_api" else "Lua Bridge"
+        self.status_pill.setText(f"Connected ({mode_lbl})")
+        self.status_pill.setObjectName("StatusPillOnline")
+        _repolish(self.status_pill)
+        self._active_resolve_state = {
+            "project_name": st.project_name,
+            "database_name": st.database_name,
+            "database_type": st.database_type,
+            "folder_path": st.folder_path,
+        }
+        self.use_active_btn.setEnabled(bool(st.project_name))
+        if st.project_name:
+            self.use_active_btn.setText(f"Use Active: {st.project_name}")
+        else:
+            self.use_active_btn.setText("Use Currently Open Project")
+
+        try:
+            listing = self.bridge.list_projects()
+            if not self.database_edit.text().strip() and listing.get("database_name"):
+                self.database_edit.setPlaceholderText(f"Current: {listing['database_name']}")
+            for pname in sorted(listing.get("projects") or []):
+                marker = "  (open)" if pname == listing.get("current_project") else ""
+                self.library_list.addItem(f"{pname}{marker}")
+            if self.library_list.count() == 0:
+                self.library_list.addItem("(No projects in current Resolve folder)")
+        except Exception as exc:
+            self.library_list.addItem(f"(Could not list Resolve projects: {exc})")
+
+    def _on_use_active_project(self) -> None:
+        pname = self._active_resolve_state.get("project_name", "")
+        if not pname:
+            return
+        self.project_name_edit.setText(pname)
+        if self._active_resolve_state.get("database_name"):
+            self.database_edit.setText(self._active_resolve_state["database_name"])
+        if self._active_resolve_state.get("database_type"):
+            idx = self.database_type_combo.findData(self._active_resolve_state["database_type"])
+            if idx >= 0:
+                self.database_type_combo.setCurrentIndex(idx)
+        if self._active_resolve_state.get("folder_path"):
+            self.folder_edit.setText(self._active_resolve_state["folder_path"])
+
+    def _on_library_item_clicked(self, item: Any) -> None:
+        txt = str(item.text() or "").strip()
+        if txt.startswith("("):
+            return
+        if txt.endswith("  (open)"):
+            txt = txt[:-8]
+        self.project_name_edit.setText(txt)
+
+    def _on_library_item_double_clicked(self, item: Any) -> None:
+        self._on_library_item_clicked(item)
+        if not str(item.text() or "").startswith("("):
+            self._on_save()
+
+    def _on_unlink(self) -> None:
+        self.workspace.set_resolve_link(self.project_root, self.component_path, None)
+        self.saved_link = None
+        self.unlinked = True
+        self.accept()
+
+    def _on_save(self) -> None:
+        pname = self.project_name_edit.text().strip()
+        if not pname:
+            QMessageBox.warning(self, "Resolve Project Link", "Enter or select a DaVinci Resolve project name.")
+            return
+        link = ResolveProjectLink(
+            project_name=pname,
+            database_name=self.database_edit.text().strip(),
+            database_type=str(self.database_type_combo.currentData() or ""),
+            folder_path=self.folder_edit.text().strip(),
+        )
+        self.workspace.set_resolve_link(self.project_root, self.component_path, link)
+        self.saved_link = link
+        self.open_after_save = self.open_after_chk.isChecked()
+
+        if self.open_after_save and self.bridge.is_connected():
+            seed_str = str(self.seed_combo.currentData() or "").strip()
+            try:
+                self.bridge.open_project(
+                    link.project_name,
+                    database_name=link.database_name,
+                    database_type=link.database_type,
+                    folder_path=link.folder_path,
+                    create_if_missing=self.create_if_missing_chk.isChecked(),
+                    seed_drp=Path(seed_str) if seed_str else None,
+                )
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "Resolve Open Warning",
+                    f"Saved link to '{link.project_name}', but Resolve reported:\n{exc}",
+                )
+        self.accept()
+
+
+class ResolveRestoreSnapshotDialog(QDialog):
+    """Safely import a historical working/vNNN/*.drp snapshot into Resolve under a non-colliding name."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget],
+        workspace: ObolWorkspace,
+        bridge: ResolveBridgeClient,
+        project_root: Path,
+        component_path: str,
+        version: int,
+        drp_path: Path,
+    ) -> None:
+        super().__init__(parent)
+        self.workspace = workspace
+        self.bridge = bridge
+        self.project_root = project_root
+        self.component_path = component_path
+        self.version = version
+        self.drp_path = drp_path
+        self.restored_project_name = ""
+        self.relinked = False
+
+        snap = load_component_snapshot(project_root, component_path)
+        link = snap.resolve_link
+        base_name = (
+            link.project_name
+            if link and link.project_name
+            else self.workspace.default_resolve_project_name(project_root, component_path)
+        )
+        default_import_name = f"{base_name}_v{version:03d}"
+
+        self.setWindowTitle(f"Restore .drp Snapshot (v{version:03d}) into Resolve")
+        self.resize(520, 280)
+
+        layout = QVBoxLayout(self)
+        info = QLabel(
+            f"Import <code>{drp_path.name}</code> into DaVinci Resolve's Project Library under a new project name "
+            "so your live Resolve project is never overwritten."
+        )
+        info.setWordWrap(True)
+        layout.addWidget(info)
+
+        form = QFormLayout()
+        self.target_name_edit = QLineEdit(default_import_name)
+        self.folder_edit = QLineEdit(link.folder_path if link else "")
+        self.folder_edit.setPlaceholderText("(Optional — current Resolve folder)")
+        form.addRow("Imported Resolve Project Name:", self.target_name_edit)
+        form.addRow("Target Resolve Folder:", self.folder_edit)
+        layout.addLayout(form)
+
+        self.open_after_chk = QCheckBox("Open restored project in Resolve immediately")
+        self.open_after_chk.setChecked(True)
+        layout.addWidget(self.open_after_chk)
+
+        self.relink_chk = QCheckBox("Re-link this Obol component to the restored project")
+        self.relink_chk.setChecked(False)
+        layout.addWidget(self.relink_chk)
+
+        self.import_btn = QPushButton("Import Snapshot into Resolve")
+        self.import_btn.setObjectName("PrimaryButton")
+        self.import_btn.clicked.connect(self._on_import)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.clicked.connect(self.reject)
+        layout.addWidget(DialogFooter(self, cancel_button=cancel_btn, primary_button=self.import_btn))
+
+    def _on_import(self) -> None:
+        target_name = self.target_name_edit.text().strip()
+        if not target_name:
+            QMessageBox.warning(self, "Restore Snapshot", "Enter a target Resolve project name.")
+            return
+        if not self.bridge.is_connected():
+            QMessageBox.warning(
+                self,
+                "Resolve Offline",
+                "Connect to DaVinci Resolve first (Studio API or Obol - Live Bridge) to import a .drp snapshot.",
+            )
+            return
+        snap = load_component_snapshot(self.project_root, self.component_path)
+        link = snap.resolve_link
+        try:
+            self.bridge.import_project_drp(
+                self.drp_path,
+                target_name,
+                database_name=(link.database_name if link else ""),
+                database_type=(link.database_type if link else ""),
+                folder_path=self.folder_edit.text().strip(),
+                open_after=self.open_after_chk.isChecked(),
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Restore Snapshot Failed", str(exc))
+            return
+
+        self.restored_project_name = target_name
+        if self.relink_chk.isChecked():
+            new_link = ResolveProjectLink(
+                project_name=target_name,
+                database_name=(link.database_name if link else ""),
+                database_type=(link.database_type if link else ""),
+                folder_path=self.folder_edit.text().strip(),
+            )
+            self.workspace.set_resolve_link(self.project_root, self.component_path, new_link)
+            self.relinked = True
+        self.accept()
+
+
+class ResolveLinkedProjectsPickerDialog(QDialog):
+    """In-Resolve picker (mode='projects') to switch to any Obol-linked Resolve project."""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget],
+        hub: ObolHub,
+        workspace: ObolWorkspace,
+        bridge: ResolveBridgeClient,
+        context_data: Optional[dict[str, Any]] = None,
+        result_file: Optional[Path] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.hub = hub
+        self.workspace = workspace
+        self.bridge = bridge
+        self.context_data = dict(context_data or {})
+        self.result_file = result_file
+
+        self.setWindowTitle("Obol — Open Linked DaVinci Resolve Project")
+        self.resize(640, 420)
+
+        layout = QVBoxLayout(self)
+        cur_proj = str(self.context_data.get("project_name", "") or "")
+        layout.addWidget(QLabel(f"Active Resolve Project: <b>{cur_proj or '(None)'}</b>"))
+
+        self.tree = QTreeWidget()
+        self.tree.setRootIsDecorated(False)
+        self.tree.setHeaderLabels(["Obol Project", "Component", "Resolve Project", "Folder / DB"])
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.itemDoubleClicked.connect(lambda _it, _c: self._on_open())
+        layout.addWidget(self.tree, 1)
+
+        for entry in self.workspace.list_resolve_linked_components():
+            loc = " / ".join(p for p in (entry.get("database_name"), entry.get("folder_path")) if p) or "Default"
+            it = QTreeWidgetItem(
+                self.tree,
+                [entry["obol_project"], entry["component_path"], entry["resolve_project"], loc],
+            )
+            it.setData(0, Qt.ItemDataRole.UserRole, entry)
+
+        self.open_btn = QPushButton("Open in Resolve")
+        self.open_btn.setObjectName("PrimaryButton")
+        self.open_btn.clicked.connect(self._on_open)
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.reject)
+        layout.addWidget(DialogFooter(self, cancel_button=close_btn, primary_button=self.open_btn))
+
+    def _on_open(self) -> None:
+        it = self.tree.currentItem()
+        if it is None:
+            QMessageBox.information(self, "Open Linked Project", "Select a linked Obol component first.")
+            return
+        entry = it.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(entry, dict):
+            return
+        params = {
+            "project_name": entry["resolve_project"],
+            "database_name": entry.get("database_name", ""),
+            "database_type": entry.get("database_type", ""),
+            "folder_path": entry.get("folder_path", ""),
+            "create_if_missing": True,
+            "seed_drp": entry.get("latest_drp", ""),
+        }
+        if self.result_file is not None:
+            _write_result_json(self.result_file, {"action": "open_project", "params": params})
+            self.accept()
+            return
+        try:
+            self.bridge.open_project(
+                entry["resolve_project"],
+                database_name=entry.get("database_name", ""),
+                database_type=entry.get("database_type", ""),
+                folder_path=entry.get("folder_path", ""),
+                create_if_missing=True,
+                seed_drp=Path(entry["latest_drp"]) if entry.get("latest_drp") else None,
+            )
+            self.accept()
+        except Exception as exc:
+            QMessageBox.warning(self, "Open Failed", str(exc))
 
 
 def launch_resolve_dialog(
@@ -1262,6 +1700,15 @@ def launch_resolve_dialog(
             result_file=res_path,
             default_project=project,
             default_component=component,
+        )
+    elif mode == "projects":
+        dlg = ResolveLinkedProjectsPickerDialog(
+            None,
+            hub,
+            workspace,
+            bridge,
+            context_data=ctx_data,
+            result_file=res_path,
         )
     else:
         from obol.gui.integrations_dialog import IntegrationsManagerDialog

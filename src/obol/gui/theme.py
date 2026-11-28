@@ -677,6 +677,52 @@ QFrame#DccExchangeBar {{
     border: 1px solid {BORDER_DEFAULT};
     border-radius: 6px;
 }}
+QFrame#ArchivedBanner {{
+    background-color: {WARNING_BG};
+    border-bottom: 1px solid {WARNING_BORDER};
+}}
+QLabel#ArchivedBannerText {{
+    color: {WARNING_TEXT};
+    font-weight: 600;
+    font-size: 12px;
+}}
+QPushButton#FilterTabButton {{
+    background-color: {BG_CARD};
+    color: {TEXT_SECONDARY};
+    border: 1px solid {BORDER_CONTROL};
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-weight: 500;
+}}
+QPushButton#FilterTabButton:hover {{
+    background-color: {BG_SUBTLE};
+    color: #ffffff;
+    border-color: {BORDER_HOVER};
+}}
+QPushButton#FilterTabButton:checked {{
+    background-color: {ACCENT};
+    color: #ffffff;
+    border-color: {ACCENT_BORDER};
+    font-weight: 600;
+}}
+QPushButton#DangerButton {{
+    background-color: {ERROR_BG};
+    color: {ERROR_TEXT};
+    border: 1px solid {ERROR_BORDER};
+    border-radius: 6px;
+    padding: 5px 11px;
+    font-weight: 600;
+}}
+QPushButton#DangerButton:hover {{
+    background-color: #7f1d1d;
+    border-color: {ERROR};
+    color: #ffffff;
+}}
+QPushButton#DangerButton:disabled {{
+    background-color: {BG_CARD};
+    color: {TEXT_DISABLED};
+    border-color: {BORDER_DEFAULT};
+}}
 QMenu {{
     background-color: {BG_WORKSPACE};
     color: {TEXT_PRIMARY};

@@ -294,6 +294,23 @@ def discover_project_components(project_root: Path) -> list[str]:
     return all_comps
 
 
+def order_tree_paths(paths: list[str], preferred_order: list[str]) -> list[str]:
+    """Orders sibling component/group paths by preferred_order, appending unordered items alphabetically."""
+    order_map: dict[str, int] = {}
+    for idx, raw in enumerate(preferred_order):
+        norm = normalize_rel_path(str(raw))
+        if norm and norm not in order_map:
+            order_map[norm] = idx
+
+    def _sort_key(path_str: str) -> tuple[int, int, str]:
+        norm = normalize_rel_path(path_str)
+        if norm in order_map:
+            return (0, order_map[norm], norm.lower())
+        return (1, 0, norm.lower())
+
+    return sorted(paths, key=_sort_key)
+
+
 class Reconciler:
     """Self-healing reconciler that synchronizes snapshot.toml with actual files on disk and ledger events."""
 
@@ -388,6 +405,11 @@ class Reconciler:
                         existing_b = next((v for v in deliv.versions if v.version == ver_num), None)
                         if existing_b is not None and src_w:
                             existing_b.source_working_version = src_w
+            elif evt.event == "COMPONENT_APPEARANCE_UPDATED":
+                if "icon" in p:
+                    snapshot.icon = str(p.get("icon") or "")
+                if "color" in p:
+                    snapshot.color = str(p.get("color") or "")
 
         working_dir = comp_dir / "working"
         if working_dir.is_dir():

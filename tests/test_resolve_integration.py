@@ -17,13 +17,17 @@ from PySide6.QtWidgets import QApplication
 
 from obol.cli.main import run_cli
 from obol.core.hub import ObolHub
-from obol.core.models import default_software_profiles
+from obol.core.models import ResolveProjectLink, default_software_profiles
+from obol.core.storage import load_component_snapshot
 from obol.core.workspace import ObolWorkspace
 from obol.gui.app import ObolMainWindow
 from obol.gui.resolve_dialogs import (
     ResolveExportPublishDialog,
     ResolveImportDialog,
     ResolveIntegrationDialog,
+    ResolveLinkedProjectsPickerDialog,
+    ResolveProjectLinkDialog,
+    ResolveRestoreSnapshotDialog,
 )
 from obol.plugins.resolve_bridge import ResolveBridgeClient
 from obol.plugins.resolve_installer import ResolveInstaller
@@ -113,7 +117,8 @@ class _MockTimeline:
 
 
 class _MockProject:
-    def __init__(self) -> None:
+    def __init__(self, name: str = "MusicVideo_Resolve") -> None:
+        self._name = name
         self.media_pool = _MockMediaPool()
         self.timeline = _MockTimeline()
         self.render_settings: dict[str, Any] = {}
@@ -121,7 +126,7 @@ class _MockProject:
         self.jobs: list[str] = []
 
     def GetName(self) -> str:
-        return "MusicVideo_Resolve"
+        return self._name
 
     def GetMediaPool(self) -> _MockMediaPool:
         return self.media_pool
@@ -174,10 +179,83 @@ class _MockProject:
 class _MockProjectManager:
     def __init__(self, project: _MockProject) -> None:
         self.project = project
+        self.projects: dict[str, _MockProject] = {project.GetName(): project}
+        self.databases: list[dict[str, str]] = [
+            {"DbName": "Local Database", "DbType": "Disk"},
+            {"DbName": "Studio_PG", "DbType": "PostgreSQL"},
+        ]
+        self.current_db: dict[str, str] = dict(self.databases[0])
+        self.folders: set[str] = {"Obol"}
+        self.current_folder: str = "root"
+        self.saved_count = 0
         self.exported_drp = ""
+        self.imported_drps: list[tuple[str, str]] = []
+
+    def GetCurrentDatabase(self) -> dict[str, str]:
+        return dict(self.current_db)
+
+    def GetDatabaseList(self) -> list[dict[str, str]]:
+        return [dict(d) for d in self.databases]
+
+    def SetCurrentDatabase(self, db_info: dict[str, Any]) -> bool:
+        for d in self.databases:
+            if d["DbName"] == db_info.get("DbName"):
+                self.current_db = dict(d)
+                return True
+        return False
+
+    def GotoRootFolder(self) -> bool:
+        self.current_folder = "root"
+        return True
+
+    def GetCurrentFolder(self) -> str:
+        return self.current_folder
+
+    def GetFolderListInCurrentFolder(self) -> list[str]:
+        return sorted(self.folders)
+
+    def CreateFolder(self, name: str) -> bool:
+        self.folders.add(name)
+        return True
+
+    def OpenFolder(self, name: str) -> bool:
+        if name in self.folders:
+            self.current_folder = name
+            return True
+        return False
+
+    def GetProjectListInCurrentFolder(self) -> list[str]:
+        return sorted(self.projects.keys())
 
     def GetCurrentProject(self) -> _MockProject:
         return self.project
+
+    def LoadProject(self, proj_name: str) -> Any:
+        found = self.projects.get(proj_name)
+        if found is None:
+            return None
+        self.project = found
+        return found
+
+    def CreateProject(self, proj_name: str) -> Any:
+        if proj_name in self.projects:
+            return None
+        p = _MockProject(name=proj_name)
+        self.projects[proj_name] = p
+        self.project = p
+        return p
+
+    def SaveProject(self) -> bool:
+        self.saved_count += 1
+        return True
+
+    def ImportProject(self, file_path: str, proj_name: str = "") -> bool:
+        target = proj_name or Path(file_path).stem
+        if target in self.projects or not Path(file_path).is_file():
+            return False
+        self.projects[target] = _MockProject(name=target)
+        self.imported_drps.append((file_path, target))
+        return True
 
     def ExportProject(self, proj_name: str, file_path: str, with_stills: bool = True) -> bool:
         self.exported_drp = file_path
@@ -239,7 +317,8 @@ class TestResolveIntegration(unittest.TestCase):
         proj = self.ws.init_project("dvr_proj", self.root / "dvr_proj")
         snap = self.ws.create_component(proj, "edit", task_template="resolve_video")
         self.assertEqual(snap.software, "resolve")
-        self.assertTrue((proj / "edit" / "working" / "v001" / "edit_v001.drp").is_file())
+        # Resolve manages projects in its database; without a real .drp seed, no placeholder .drp should be created
+        self.assertEqual(snap.working_versions, [])
 
     def test_resolve_bridge_file_ipc_and_bindings(self) -> None:
         self.bridge.set_project_binding("ResolveProjA", "mv_proj", "video/edit")
@@ -546,7 +625,179 @@ class TestResolveIntegration(unittest.TestCase):
         win = ObolMainWindow(hub=self.hub, initial_project="gui_dvr", initial_component="finish")
         self.assertIn("Resolve:", win.resolve_status_pill.text())
         self.assertIn("Resolve", win.dcc_export_btn.text())
+        self.assertFalse(win.resolve_project_banner.isHidden())
+        self.assertEqual(win.working_vup_btn.text(), "Snapshot .drp")
         win.close()
+
+    def test_resolve_project_link_lifecycle_and_guard(self) -> None:
+        proj = self.ws.init_project("film_link", self.root / "film_link")
+        self.ws.create_component(proj, "grade", task_template="resolve_video")
+
+        # Resolve component must NOT create a bogus placeholder text .drp via version_up_working
+        with self.assertRaises(RuntimeError):
+            self.ws.version_up_working(proj, "grade")
+
+        # Default Resolve project name suggestion
+        suggested = self.ws.default_resolve_project_name(proj, "grade")
+        self.assertTrue(suggested.endswith("_grade"))
+
+        # Persist ResolveProjectLink in snapshot.toml and mirror into project_bindings.json
+        link = ResolveProjectLink(
+            project_name="FilmLink_Grade",
+            database_name="Local Database",
+            database_type="Disk",
+            folder_path="Obol",
+        )
+        self.ws.set_resolve_link(proj, "grade", link)
+        reloaded = load_component_snapshot(proj, "grade")
+        self.assertIsNotNone(reloaded.resolve_link)
+        assert reloaded.resolve_link is not None
+        self.assertEqual(reloaded.resolve_link.project_name, "FilmLink_Grade")
+        self.assertEqual(reloaded.resolve_link.database_name, "Local Database")
+        self.assertEqual(reloaded.resolve_link.folder_path, "Obol")
+        self.assertEqual(
+            self.bridge.get_project_binding("FilmLink_Grade"),
+            {"project_name": "film_link", "component_path": "grade"},
+        )
+
+        linked_list = self.ws.list_resolve_linked_components()
+        self.assertEqual(len(linked_list), 1)
+        self.assertEqual(linked_list[0]["resolve_project"], "FilmLink_Grade")
+
+        # Unlinking clears both snapshot and reverse binding
+        self.ws.set_resolve_link(proj, "grade", None)
+        self.assertIsNone(load_component_snapshot(proj, "grade").resolve_link)
+        self.assertIsNone(self.bridge.get_project_binding("FilmLink_Grade"))
+
+    def test_resolve_bridge_project_manager_and_pending_open(self) -> None:
+        mock_res = _MockResolveApp()
+        studio_bridge = ResolveBridgeClient(self.hub, allow_studio_api=True, studio_resolve_obj=mock_res)
+
+        # List projects
+        listing = studio_bridge.list_projects()
+        self.assertEqual(listing["database_name"], "Local Database")
+        self.assertIn("MusicVideo_Resolve", listing["projects"])
+
+        # Open missing project without create_if_missing returns structured missing result
+        miss = studio_bridge.open_project("NewSpot_Edit", create_if_missing=False)
+        self.assertFalse(miss["opened"])
+        self.assertTrue(miss["missing"])
+
+        # Create project in folder & switch DB
+        created = studio_bridge.create_project(
+            "NewSpot_Edit",
+            database_name="Studio_PG",
+            database_type="PostgreSQL",
+            folder_path="Obol",
+        )
+        self.assertTrue(created["created"])
+        self.assertEqual(mock_res.pm.GetCurrentProject().GetName(), "NewSpot_Edit")
+        self.assertEqual(mock_res.pm.current_db["DbName"], "Studio_PG")
+        self.assertEqual(mock_res.pm.current_folder, "Obol")
+
+        # Switch back to MusicVideo_Resolve consistently
+        sw = studio_bridge.open_project("MusicVideo_Resolve")
+        self.assertTrue(sw["opened"])
+        self.assertEqual(mock_res.pm.GetCurrentProject().GetName(), "MusicVideo_Resolve")
+
+        # Export .drp calls SaveProject() first
+        snap_drp = self.root / "snap_v001.drp"
+        studio_bridge.export_project_drp(snap_drp, save_first=True)
+        self.assertTrue(snap_drp.is_file())
+        self.assertEqual(mock_res.pm.saved_count, 1)
+
+        # Import historical .drp under non-colliding name
+        imp = studio_bridge.import_project_drp(snap_drp, "MusicVideo_Resolve_v001", open_after=True)
+        self.assertTrue(imp["imported"])
+        self.assertTrue(imp["opened"])
+        self.assertEqual(mock_res.pm.GetCurrentProject().GetName(), "MusicVideo_Resolve_v001")
+
+        # Offline pending_open handoff
+        offline_bridge = ResolveBridgeClient(self.hub, allow_studio_api=False)
+        staged = offline_bridge.open_or_stage_project(
+            "MusicVideo_Resolve",
+            database_name="Local Database",
+            folder_path="Obol",
+            latest_drp=snap_drp,
+            launch_if_offline=False,
+        )
+        self.assertEqual(staged["mode"], "staged_pending")
+        pending = offline_bridge.read_pending_open()
+        self.assertIsNotNone(pending)
+        assert pending is not None
+        self.assertEqual(pending["project_name"], "MusicVideo_Resolve")
+        self.assertEqual(pending["folder_path"], "Obol")
+        offline_bridge.clear_pending_open()
+        self.assertIsNone(offline_bridge.read_pending_open())
+
+    def test_resolve_project_cli_and_dialogs(self) -> None:
+        proj = self.ws.init_project("cli_rlink", self.root / "cli_rlink")
+        self.ws.create_component(proj, "edit", task_template="resolve_video")
+
+        # CLI: obol resolve link & open (offline staged)
+        rc = run_cli(
+            [
+                "resolve", "link",
+                "-p", "cli_rlink",
+                "-t", "edit",
+                "--resolve-project", "CLI_Edit_Proj",
+                "--database", "Local Database",
+                "--folder", "Obol",
+                "--json",
+            ],
+            hub=self.hub,
+        )
+        self.assertEqual(rc, 0)
+        snap = load_component_snapshot(proj, "edit")
+        self.assertIsNotNone(snap.resolve_link)
+        assert snap.resolve_link is not None
+        self.assertEqual(snap.resolve_link.project_name, "CLI_Edit_Proj")
+
+        rc_open = run_cli(
+            ["resolve", "open", "-p", "cli_rlink", "-t", "edit", "--no-launch", "--no-studio-api", "--json"],
+            hub=self.hub,
+        )
+        self.assertEqual(rc_open, 0)
+        self.assertIsNotNone(self.bridge.read_pending_open())
+        self.bridge.clear_pending_open()
+
+        # Dialogs: ResolveProjectLinkDialog, ResolveRestoreSnapshotDialog, ResolveLinkedProjectsPickerDialog
+        mock_res = _MockResolveApp()
+        studio_bridge = ResolveBridgeClient(self.hub, allow_studio_api=True, studio_resolve_obj=mock_res)
+
+        d_link = ResolveProjectLinkDialog(None, self.hub, self.ws, studio_bridge, proj, "edit")
+        d_link._on_use_active_project()
+        self.assertEqual(d_link.project_name_edit.text(), "MusicVideo_Resolve")
+        d_link._on_save()
+        self.assertEqual(load_component_snapshot(proj, "edit").resolve_link.project_name, "MusicVideo_Resolve")
+        d_link.close()
+
+        # Ingest a .drp snapshot and restore it via ResolveRestoreSnapshotDialog
+        raw_drp = self.root / "edit_snap.drp"
+        raw_drp.write_bytes(b"DRPDATA")
+        wb = self.ws.ingest_working_files(proj, "edit", [raw_drp], comment="Test snapshot")
+        drp_abs = (proj / "edit" / wb.primary_file).resolve()
+
+        d_rest = ResolveRestoreSnapshotDialog(None, self.ws, studio_bridge, proj, "edit", wb.version, drp_abs)
+        self.assertEqual(d_rest.target_name_edit.text(), "MusicVideo_Resolve_v001")
+        d_rest._on_import()
+        self.assertEqual(d_rest.restored_project_name, "MusicVideo_Resolve_v001")
+        self.assertEqual(mock_res.pm.GetCurrentProject().GetName(), "MusicVideo_Resolve_v001")
+        d_rest.close()
+
+        # Picker dialog in result_file mode
+        pick_res = self.root / "pick_result.json"
+        d_pick = ResolveLinkedProjectsPickerDialog(
+            None, self.hub, self.ws, studio_bridge, context_data={"project_name": "MusicVideo_Resolve"}, result_file=pick_res
+        )
+        self.assertGreaterEqual(d_pick.tree.topLevelItemCount(), 1)
+        d_pick.tree.setCurrentItem(d_pick.tree.topLevelItem(0))
+        d_pick._on_open()
+        self.assertTrue(pick_res.is_file())
+        pick_plan = json.loads(pick_res.read_text(encoding="utf-8"))
+        self.assertEqual(pick_plan["action"], "open_project")
+        self.assertEqual(pick_plan["params"]["project_name"], "MusicVideo_Resolve")
+        d_pick.close()
 
 
 if __name__ == "__main__":

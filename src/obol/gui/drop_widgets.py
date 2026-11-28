@@ -108,6 +108,8 @@ class DropListWidget(QListWidget):
         self.setDragDropMode(QAbstractItemView.DragDropMode.DropOnly)
         self._empty_title: str = ""
         self._empty_subtitle: str = ""
+        self._filter_active: bool = False
+        self._filter_query: str = ""
 
     def set_empty_placeholder(self, title: str, subtitle: str = "") -> None:
         self._empty_title = title
@@ -115,17 +117,24 @@ class DropListWidget(QListWidget):
         if self.viewport() is not None:
             self.viewport().update()
 
+    def set_filter_active(self, active: bool, query: str = "") -> None:
+        """Marks whether an active search filter is hiding items so empty results can be painted."""
+        self._filter_active = bool(active)
+        self._filter_query = query.strip()
+        if self.viewport() is not None:
+            self.viewport().update()
+
     def paintEvent(self, event: QPaintEvent) -> None:
         super().paintEvent(event)
-        total = self.topLevelItemCount()
+        total = self.count()
         if total == 0:
             if self._empty_title or self._empty_subtitle:
                 _paint_empty_placeholder(self, self._empty_title, self._empty_subtitle)
         elif self._filter_active:
             all_hidden = all(
-                self.topLevelItem(i).isHidden()
+                self.item(i).isHidden()
                 for i in range(total)
-                if self.topLevelItem(i) is not None
+                if self.item(i) is not None
             )
             if all_hidden:
                 title = (

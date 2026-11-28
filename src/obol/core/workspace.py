@@ -19,6 +19,7 @@ from obol.core.models import (
     PublishedDeliverable,
     PublishItem,
     RepoAsset,
+    ResolveProjectLink,
     TrackedFile,
     VersionBundle,
     VersionUpStrategy,
@@ -122,6 +123,92 @@ class ObolWorkspace:
         ProjectIndex(project_root).rebuild_all()
         return project_root
 
+    def load_project_config(self, project_root: Path) -> ProjectConfig:
+        """Loads .obol/project.toml for project_root, returning a default ProjectConfig if absent."""
+        proj_toml = project_root / ".obol" / "project.toml"
+        raw = load_toml_with_fallback(proj_toml)
+        if raw is not None:
+            return ProjectConfig.from_dict(raw)
+        fallback_name = project_root.name or "Untitled"
+        return ProjectConfig(name=fallback_name, code=fallback_name[:3].lower() or "prj")
+
+    def save_project_config(self, project_root: Path, config: ProjectConfig) -> ProjectConfig:
+        """Saves .obol/project.toml atomically."""
+        proj_toml = project_root / ".obol" / "project.toml"
+        atomic_write_toml(proj_toml, config.to_dict())
+        return config
+
+    def set_component_order(self, project_root: Path, ordered_paths: list[str]) -> list[str]:
+        """Persists custom component/group display ordering in .obol/project.toml."""
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for raw in ordered_paths:
+            norm = normalize_rel_path(str(raw))
+            if norm and norm not in seen:
+                seen.add(norm)
+                cleaned.append(norm)
+        cfg = self.load_project_config(project_root)
+        cfg.component_order = cleaned
+        self.save_project_config(project_root, cfg)
+        return cleaned
+
+    def set_component_appearance(
+        self,
+        project_root: Path,
+        component_path: str,
+        *,
+        icon: Optional[str] = None,
+        color: Optional[str] = None,
+    ) -> ComponentSnapshot:
+        """Updates a component's custom icon and/or colour in snapshot.toml and logs a ledger event."""
+        norm_comp = normalize_rel_path(component_path)
+        snapshot = load_component_snapshot(project_root, norm_comp)
+        payload: dict[str, Any] = {}
+        if icon is not None:
+            snapshot.icon = str(icon).strip()
+            payload["icon"] = snapshot.icon
+        if color is not None:
+            snapshot.color = str(color).strip()
+            payload["color"] = snapshot.color
+        if payload:
+            evt = append_event(project_root, norm_comp, "COMPONENT_APPEARANCE_UPDATED", payload)
+            snapshot.last_event_id = evt.id
+            save_component_snapshot(project_root, snapshot)
+        return snapshot
+
+    def set_group_appearance(
+        self,
+        project_root: Path,
+        group_prefix: str,
+        *,
+        icon: Optional[str] = None,
+        color: Optional[str] = None,
+    ) -> dict[str, str]:
+        """Updates a parent group folder's custom icon and/or colour in .obol/project.toml."""
+        norm_group = normalize_rel_path(group_prefix)
+        if not norm_group:
+            raise ValueError("Group path is required.")
+        cfg = self.load_project_config(project_root)
+        entry = dict(cfg.group_styles.get(norm_group, {}))
+        if icon is not None:
+            cleaned_icon = str(icon).strip()
+            if cleaned_icon:
+                entry["icon"] = cleaned_icon
+            else:
+                entry.pop("icon", None)
+        if color is not None:
+            cleaned_color = str(color).strip()
+            if cleaned_color:
+                entry["color"] = cleaned_color
+            else:
+                entry.pop("color", None)
+        if entry:
+            cfg.group_styles[norm_group] = entry
+        else:
+            cfg.group_styles.pop(norm_group, None)
+        self.save_project_config(project_root, cfg)
+        return entry
+
     def create_component(
         self,
         project_root: Path,
@@ -130,6 +217,8 @@ class ObolWorkspace:
         software_override: Optional[str] = None,
         seed_initial_working: bool = True,
         seed_override: Optional[str] = None,
+        icon: str = "",
+        color: str = "",
     ) -> ComponentSnapshot:
         """Creates a Triad Component ({working, repo, published}) at any hierarchy depth."""
         norm_comp = normalize_rel_path(component_path)
@@ -144,12 +233,19 @@ class ObolWorkspace:
             task_template=tt.name,
             software=sw_key,
             repo_routes=tt.repo_routes,
+            icon=str(icon or "").strip(),
+            color=str(color or "").strip(),
         )
+        create_payload: dict[str, Any] = {"task_template": tt.name, "software": sw_key}
+        if snapshot.icon:
+            create_payload["icon"] = snapshot.icon
+        if snapshot.color:
+            create_payload["color"] = snapshot.color
         evt = append_event(
             project_root,
             norm_comp,
             "COMPONENT_CREATED",
-            {"task_template": tt.name, "software": sw_key},
+            create_payload,
         )
         snapshot.last_event_id = evt.id
         save_component_snapshot(project_root, snapshot)
@@ -161,19 +257,20 @@ class ObolWorkspace:
                 task_template=tt,
                 seed_override=seed_override,
             )
-            used_seed_name = (
-                resolved_seed.display_label()
-                if resolved_seed is not None
-                else (seed_override or tt.seed_file_template)
-            )
-            self.version_up_working(
-                project_root=project_root,
-                component_path=norm_comp,
-                comment=f"Initial v001 from seed template '{used_seed_name}'",
-                strategy=VersionUpStrategy.FROM_SEED_TEMPLATE,
-                seed_file_override=seed_override,
-            )
-            snapshot = load_component_snapshot(project_root, norm_comp)
+            if sw_key != "resolve" or resolved_seed is not None:
+                used_seed_name = (
+                    resolved_seed.display_label()
+                    if resolved_seed is not None
+                    else (seed_override or tt.seed_file_template)
+                )
+                self.version_up_working(
+                    project_root=project_root,
+                    component_path=norm_comp,
+                    comment=f"Initial v001 from seed template '{used_seed_name}'",
+                    strategy=VersionUpStrategy.FROM_SEED_TEMPLATE,
+                    seed_file_override=seed_override,
+                )
+                snapshot = load_component_snapshot(project_root, norm_comp)
 
         ProjectIndex(project_root).index_component(snapshot)
         return snapshot
@@ -216,6 +313,12 @@ class ObolWorkspace:
 
         src_ver_dir = (comp_dir / parent_bundle.folder_rel) if parent_bundle else None
         src_primary = (comp_dir / parent_bundle.primary_file) if (parent_bundle and parent_bundle.primary_file) else None
+
+        if snapshot.software == "resolve" and seed_path is None and (src_primary is None or not src_primary.is_file()):
+            raise RuntimeError(
+                "DaVinci Resolve manages projects inside its Project Library database rather than standalone files. "
+                "Link/open a Resolve project and use 'Snapshot .drp' (or ingest an existing .drp file) to create a working snapshot."
+            )
 
         ctx = TaskContext(
             project_root=project_root,
@@ -486,6 +589,107 @@ class ObolWorkspace:
         launch_file_with_profile(target_file, profile)
         return target_file
 
+    def default_resolve_project_name(self, project_root: Path, component_path: str) -> str:
+        """Suggests a clean, unique Resolve Project Library name for a component (e.g. 'flm_edit')."""
+        norm_comp = normalize_rel_path(component_path)
+        pconf = self.load_project_config(project_root)
+        prefix = re.sub(r"[^A-Za-z0-9_-]+", "_", (pconf.code or pconf.name or "obol").strip()).strip("_") or "obol"
+        comp_slug = re.sub(r"[^A-Za-z0-9_-]+", "_", norm_comp.replace("/", "_")).strip("_") or "video"
+        return f"{prefix}_{comp_slug}"
+
+    def get_resolve_link(self, project_root: Path, component_path: str) -> Optional[ResolveProjectLink]:
+        norm_comp = normalize_rel_path(component_path)
+        snapshot = load_component_snapshot(project_root, norm_comp)
+        return snapshot.resolve_link
+
+    def set_resolve_link(
+        self,
+        project_root: Path,
+        component_path: str,
+        link: Optional[ResolveProjectLink],
+        *,
+        sync_bridge_binding: bool = True,
+    ) -> ComponentSnapshot:
+        """Links (or unlinks) an Obol component to a DaVinci Resolve Project Library entry."""
+        norm_comp = normalize_rel_path(component_path)
+        snapshot = load_component_snapshot(project_root, norm_comp)
+        prev_name = snapshot.resolve_link.project_name if snapshot.resolve_link else ""
+        cleaned = (
+            ResolveProjectLink(
+                project_name=link.project_name.strip(),
+                database_name=link.database_name.strip(),
+                database_type=link.database_type.strip(),
+                folder_path=link.folder_path.replace("\\", "/").strip("/"),
+                linked_at=link.linked_at or utc_now_iso(),
+            )
+            if (link is not None and link.project_name.strip())
+            else None
+        )
+        snapshot.resolve_link = cleaned
+
+        evt = append_event(
+            project_root,
+            norm_comp,
+            "RESOLVE_LINK_UPDATED",
+            {
+                "project_name": cleaned.project_name if cleaned else "",
+                "database_name": cleaned.database_name if cleaned else "",
+                "database_type": cleaned.database_type if cleaned else "",
+                "folder_path": cleaned.folder_path if cleaned else "",
+            },
+        )
+        snapshot.last_event_id = evt.id
+        save_component_snapshot(project_root, snapshot)
+        ProjectIndex(project_root).index_component(snapshot)
+
+        if sync_bridge_binding:
+            try:
+                from obol.plugins.resolve_bridge import ResolveBridgeClient
+
+                bridge = ResolveBridgeClient(self.hub, allow_studio_api=False)
+                pconf = self.load_project_config(project_root)
+                if prev_name and (cleaned is None or prev_name != cleaned.project_name):
+                    existing_b = bridge.get_project_binding(prev_name)
+                    if existing_b and existing_b.get("project_name") == pconf.name and existing_b.get("component_path") == norm_comp:
+                        bridge.remove_project_binding(prev_name)
+                if cleaned is not None:
+                    bridge.set_project_binding(cleaned.project_name, pconf.name, norm_comp)
+            except Exception:
+                pass
+
+        return snapshot
+
+    def list_resolve_linked_components(self) -> list[dict[str, Any]]:
+        """Lists all Obol components across registered projects that have a ResolveProjectLink."""
+        results: list[dict[str, Any]] = []
+        for proj in self.hub.list_projects():
+            proot = Path(proj.local_path)
+            if not proot.is_dir():
+                continue
+            for comp in discover_project_components(proot):
+                try:
+                    snap = load_component_snapshot(proot, comp)
+                except Exception:
+                    continue
+                if snap.resolve_link and snap.resolve_link.project_name:
+                    latest_drp = ""
+                    if snap.working_versions:
+                        last_w = snap.working_versions[-1]
+                        cand = (proot / comp / last_w.primary_file).resolve()
+                        if cand.is_file() and cand.suffix.lower() == ".drp":
+                            latest_drp = str(cand)
+                    results.append({
+                        "obol_project": proj.name,
+                        "project_root": str(proot.resolve()),
+                        "component_path": comp,
+                        "resolve_project": snap.resolve_link.project_name,
+                        "database_name": snap.resolve_link.database_name,
+                        "database_type": snap.resolve_link.database_type,
+                        "folder_path": snap.resolve_link.folder_path,
+                        "latest_drp": latest_drp,
+                    })
+        return results
+
     def ingest_working_files(
         self,
         project_root: Path,
@@ -495,6 +699,7 @@ class ObolWorkspace:
         tags: Optional[list[str]] = None,
         copy_mode: str = "copy",
         rename_to_convention: bool = True,
+        custom: Optional[dict[str, Any]] = None,
     ) -> VersionBundle:
         """Ingests external working file(s) or a folder bundle into the next working/vNNN/ version folder."""
         if not source_paths:
@@ -603,6 +808,7 @@ class ObolWorkspace:
             comment=comment or f"Ingested working {src_summary}",
             parent_version=prev_bundle.version if prev_bundle else 0,
             tags=list(tags or []),
+            custom=dict(custom or {}),
         )
         snapshot.working_versions.append(bundle)
 
@@ -1452,6 +1658,30 @@ class ObolWorkspace:
             safe_rmtree(meta_dir)
         if delete_files and comp_dir.exists():
             safe_rmtree(comp_dir)
+        # Prune deleted component (and orphaned groups) from project.toml order & group styles
+        proj_toml = project_root / ".obol" / "project.toml"
+        if proj_toml.exists():
+            cfg = self.load_project_config(project_root)
+            remaining = set(discover_project_components(project_root))
+            valid_groups: set[str] = set()
+            for comp in remaining:
+                parts = comp.split("/")
+                for depth in range(1, len(parts)):
+                    valid_groups.add("/".join(parts[:depth]))
+            valid_paths = remaining | valid_groups
+            changed = False
+            if cfg.component_order:
+                new_order = [p for p in cfg.component_order if p in valid_paths]
+                if new_order != cfg.component_order:
+                    cfg.component_order = new_order
+                    changed = True
+            if cfg.group_styles:
+                new_styles = {g: st for g, st in cfg.group_styles.items() if g in valid_groups}
+                if new_styles != cfg.group_styles:
+                    cfg.group_styles = new_styles
+                    changed = True
+            if changed:
+                self.save_project_config(project_root, cfg)
         ProjectIndex(project_root).rebuild_all()
         return True
 

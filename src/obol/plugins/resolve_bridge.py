@@ -6,6 +6,7 @@ import importlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 import uuid
@@ -151,6 +152,9 @@ class ResolveSessionState:
     product_name: str = ""
     version: str = ""
     project_name: str = ""
+    database_name: str = ""
+    database_type: str = ""
+    folder_path: str = ""
     timeline_name: str = ""
     current_page: str = ""
     current_bin: str = ""
@@ -175,6 +179,7 @@ class ResolveBridgeClient:
         self.tmp_dir = self.bridge_dir / "tmp"
         self.state_path = self.bridge_dir / "state.json"
         self.bindings_path = self.bridge_dir / "project_bindings.json"
+        self.pending_open_path = self.bridge_dir / "pending_open.json"
         self.stop_flag_path = self.bridge_dir / "stop.flag"
         self.allow_studio_api = allow_studio_api
         self._studio_resolve_override = studio_resolve_obj
@@ -257,6 +262,25 @@ class ResolveBridgeClient:
                 presets = self._extract_preset_names(raw_presets)
                 raw_qe = proj.GetQuickExportRenderPresets() if proj and hasattr(proj, "GetQuickExportRenderPresets") else []
                 qe_presets = self._extract_preset_names(raw_qe)
+                db_name = ""
+                db_type = ""
+                folder_path = ""
+                if pm:
+                    try:
+                        if hasattr(pm, "GetCurrentDatabase"):
+                            db_info = pm.GetCurrentDatabase() or {}
+                            if isinstance(db_info, dict):
+                                db_name = str(db_info.get("DbName", "") or "")
+                                db_type = str(db_info.get("DbType", "") or "")
+                    except Exception:
+                        pass
+                    try:
+                        if hasattr(pm, "GetCurrentFolder"):
+                            raw_f = str(pm.GetCurrentFolder() or "").strip()
+                            if raw_f and raw_f.lower() != "root":
+                                folder_path = raw_f
+                    except Exception:
+                        pass
                 return ResolveSessionState(
                     connected=True,
                     mode="studio_api",
@@ -265,6 +289,9 @@ class ResolveBridgeClient:
                     product_name=str(res.GetProductName() or "DaVinci Resolve Studio"),
                     version=str(res.GetVersionString() or ""),
                     project_name=str(proj.GetName() if proj else ""),
+                    database_name=db_name,
+                    database_type=db_type,
+                    folder_path=folder_path,
                     timeline_name=str(tl.GetName() if tl else ""),
                     current_page=str(res.GetCurrentPage() or ""),
                     current_bin=str(curr_bin.GetName() if curr_bin else ""),
@@ -297,6 +324,9 @@ class ResolveBridgeClient:
             product_name=str(raw.get("product_name", "")),
             version=str(raw.get("version", "")),
             project_name=str(raw.get("project_name", "")),
+            database_name=str(raw.get("database_name", "")),
+            database_type=str(raw.get("database_type", "")),
+            folder_path=str(raw.get("folder_path", "")),
             timeline_name=str(raw.get("timeline_name", "")),
             current_page=str(raw.get("current_page", "")),
             current_bin=str(raw.get("current_bin", "")),
@@ -411,9 +441,237 @@ class ResolveBridgeClient:
             results.extend(cls._walk_media_pool_clips(sub, curr_path))
         return results
 
+    @staticmethod
+    def _navigate_pm(
+        pm: Any,
+        *,
+        database_name: str = "",
+        database_type: str = "",
+        folder_path: str = "",
+        create_folders: bool = False,
+    ) -> dict[str, str]:
+        """Navigates Resolve's Project Manager to the requested database and folder."""
+        cur_db_name = ""
+        cur_db_type = ""
+        if hasattr(pm, "GetCurrentDatabase"):
+            try:
+                cur_db = pm.GetCurrentDatabase() or {}
+                if isinstance(cur_db, dict):
+                    cur_db_name = str(cur_db.get("DbName", "") or "")
+                    cur_db_type = str(cur_db.get("DbType", "") or "")
+            except Exception:
+                pass
+
+        if database_name and database_name != cur_db_name and hasattr(pm, "SetCurrentDatabase"):
+            target_db: dict[str, Any] = {"DbName": database_name}
+            if database_type:
+                target_db["DbType"] = database_type
+            elif hasattr(pm, "GetDatabaseList"):
+                try:
+                    for item in pm.GetDatabaseList() or []:
+                        if isinstance(item, dict) and str(item.get("DbName", "")) == database_name:
+                            target_db = dict(item)
+                            break
+                except Exception:
+                    pass
+            target_db.setdefault("DbType", "Disk")
+            ok_db = bool(pm.SetCurrentDatabase(target_db))
+            if not ok_db:
+                raise RuntimeError(f"Failed to switch Resolve Project Library to '{database_name}'.")
+            cur_db_name = str(target_db.get("DbName", database_name))
+            cur_db_type = str(target_db.get("DbType", database_type))
+
+        clean_folder = folder_path.replace("\\", "/").strip("/")
+        if clean_folder:
+            if hasattr(pm, "GotoRootFolder"):
+                pm.GotoRootFolder()
+            for seg in [s for s in clean_folder.split("/") if s.strip()]:
+                opened = bool(pm.OpenFolder(seg)) if hasattr(pm, "OpenFolder") else False
+                if not opened:
+                    if create_folders and hasattr(pm, "CreateFolder"):
+                        pm.CreateFolder(seg)
+                        opened = bool(pm.OpenFolder(seg)) if hasattr(pm, "OpenFolder") else False
+                    if not opened:
+                        raise RuntimeError(f"Failed to open Resolve Project Manager folder '{clean_folder}'.")
+        elif folder_path == "/" and hasattr(pm, "GotoRootFolder"):
+            pm.GotoRootFolder()
+
+        cur_folder = ""
+        if hasattr(pm, "GetCurrentFolder"):
+            try:
+                raw_f = str(pm.GetCurrentFolder() or "").strip()
+                cur_folder = "" if raw_f.lower() == "root" else raw_f
+            except Exception:
+                pass
+        return {
+            "database_name": cur_db_name,
+            "database_type": cur_db_type,
+            "folder_path": clean_folder or cur_folder,
+        }
+
     def _exec_direct_studio(self, res: Any, action: str, params: dict[str, Any]) -> dict[str, Any]:
         pm = res.GetProjectManager()
-        project = pm.GetCurrentProject() if pm else None
+        if pm is None:
+            raise RuntimeError("DaVinci Resolve Project Manager is unavailable.")
+
+        if action == "list_projects":
+            nav = self._navigate_pm(
+                pm,
+                database_name=str(params.get("database_name", "") or ""),
+                database_type=str(params.get("database_type", "") or ""),
+                folder_path=str(params.get("folder_path", "") or ""),
+                create_folders=False,
+            )
+            dbs: list[dict[str, str]] = []
+            if hasattr(pm, "GetDatabaseList"):
+                try:
+                    for item in pm.GetDatabaseList() or []:
+                        if isinstance(item, dict) and item.get("DbName"):
+                            dbs.append({
+                                "DbName": str(item.get("DbName", "")),
+                                "DbType": str(item.get("DbType", "")),
+                            })
+                except Exception:
+                    pass
+            projects = [str(p) for p in (pm.GetProjectListInCurrentFolder() or []) if str(p).strip()]
+            folders = (
+                [str(f) for f in (pm.GetFolderListInCurrentFolder() or []) if str(f).strip()]
+                if hasattr(pm, "GetFolderListInCurrentFolder")
+                else []
+            )
+            cur_proj = pm.GetCurrentProject()
+            return {
+                "database_name": nav["database_name"],
+                "database_type": nav["database_type"],
+                "folder_path": nav["folder_path"],
+                "databases": dbs,
+                "folders": folders,
+                "projects": projects,
+                "current_project": str(cur_proj.GetName() if cur_proj else ""),
+            }
+
+        if action == "open_project":
+            pname = str(params.get("project_name", "") or "").strip()
+            if not pname:
+                raise RuntimeError("Missing project_name for open_project.")
+            create_if_missing = bool(params.get("create_if_missing", False))
+            seed_drp = str(params.get("seed_drp", "") or "").strip()
+            nav = self._navigate_pm(
+                pm,
+                database_name=str(params.get("database_name", "") or ""),
+                database_type=str(params.get("database_type", "") or ""),
+                folder_path=str(params.get("folder_path", "") or ""),
+                create_folders=create_if_missing,
+            )
+            cur_proj = pm.GetCurrentProject()
+            if cur_proj and str(cur_proj.GetName() or "") == pname:
+                return {
+                    "opened": True,
+                    "created": False,
+                    "imported": False,
+                    "already_open": True,
+                    "project_name": pname,
+                    **nav,
+                }
+            loaded = pm.LoadProject(pname)
+            if loaded:
+                return {
+                    "opened": True,
+                    "created": False,
+                    "imported": False,
+                    "already_open": False,
+                    "project_name": pname,
+                    **nav,
+                }
+            if create_if_missing:
+                if seed_drp and Path(seed_drp).is_file() and hasattr(pm, "ImportProject"):
+                    ok_imp = bool(pm.ImportProject(seed_drp, pname))
+                    if ok_imp and pm.LoadProject(pname):
+                        return {
+                            "opened": True,
+                            "created": True,
+                            "imported": True,
+                            "already_open": False,
+                            "project_name": pname,
+                            **nav,
+                        }
+                created = pm.CreateProject(pname)
+                if created:
+                    return {
+                        "opened": True,
+                        "created": True,
+                        "imported": False,
+                        "already_open": False,
+                        "project_name": pname,
+                        **nav,
+                    }
+                raise RuntimeError(f"Failed to create DaVinci Resolve project '{pname}'.")
+            return {
+                "opened": False,
+                "missing": True,
+                "project_name": pname,
+                **nav,
+            }
+
+        if action == "create_project":
+            pname = str(params.get("project_name", "") or "").strip()
+            if not pname:
+                raise RuntimeError("Missing project_name for create_project.")
+            seed_drp = str(params.get("seed_drp", "") or "").strip()
+            nav = self._navigate_pm(
+                pm,
+                database_name=str(params.get("database_name", "") or ""),
+                database_type=str(params.get("database_type", "") or ""),
+                folder_path=str(params.get("folder_path", "") or ""),
+                create_folders=True,
+            )
+            if seed_drp and Path(seed_drp).is_file() and hasattr(pm, "ImportProject"):
+                ok_imp = bool(pm.ImportProject(seed_drp, pname))
+                if not ok_imp:
+                    raise RuntimeError(f"Resolve failed to import seed .drp as project '{pname}'.")
+                if not pm.LoadProject(pname):
+                    raise RuntimeError(f"Imported '{pname}' from seed .drp, but failed to load it.")
+                return {"created": True, "imported": True, "opened": True, "project_name": pname, **nav}
+            created = pm.CreateProject(pname)
+            if not created:
+                raise RuntimeError(
+                    f"Resolve could not create project '{pname}' (a project with that name may already exist)."
+                )
+            return {"created": True, "imported": False, "opened": True, "project_name": pname, **nav}
+
+        if action == "import_project_drp":
+            drp_path = str(params.get("drp_path", "") or "").strip()
+            pname = str(params.get("project_name", "") or "").strip()
+            open_after = bool(params.get("open_after", True))
+            if not drp_path or not Path(drp_path).is_file():
+                raise RuntimeError(f".drp file not found: {drp_path}")
+            nav = self._navigate_pm(
+                pm,
+                database_name=str(params.get("database_name", "") or ""),
+                database_type=str(params.get("database_type", "") or ""),
+                folder_path=str(params.get("folder_path", "") or ""),
+                create_folders=True,
+            )
+            if not hasattr(pm, "ImportProject"):
+                raise RuntimeError("Resolve ProjectManager.ImportProject is unavailable.")
+            ok_imp = bool(pm.ImportProject(drp_path, pname) if pname else pm.ImportProject(drp_path))
+            if not ok_imp:
+                raise RuntimeError(
+                    f"Resolve failed to import .drp as '{pname or Path(drp_path).stem}' "
+                    "(ensure the target project name does not already exist)."
+                )
+            opened = False
+            if open_after and pname:
+                opened = bool(pm.LoadProject(pname))
+            return {
+                "imported": True,
+                "opened": opened,
+                "project_name": pname or Path(drp_path).stem,
+                "drp_path": drp_path,
+                **nav,
+            }
+
+        project = pm.GetCurrentProject()
         if project is None:
             raise RuntimeError("No DaVinci Resolve project is currently open.")
         media_pool = project.GetMediaPool()
@@ -575,16 +833,22 @@ class ResolveBridgeClient:
         if action == "export_project_drp":
             out_file = Path(str(params["output_file"])).resolve()
             out_file.parent.mkdir(parents=True, exist_ok=True)
+            if params.get("save_first", True) and hasattr(pm, "SaveProject"):
+                try:
+                    pm.SaveProject()
+                except Exception:
+                    pass
+            target_proj = str(params.get("project_name", "") or "").strip() or str(project.GetName())
             ok = bool(
                 pm.ExportProject(
-                    project.GetName(),
+                    target_proj,
                     str(out_file),
                     bool(params.get("with_stills_and_luts", True)),
                 )
             )
             if not ok:
                 raise RuntimeError("Resolve failed to export .drp project snapshot.")
-            return {"output_file": str(out_file)}
+            return {"output_file": str(out_file), "project_name": target_proj}
 
         raise RuntimeError(f"Unsupported Resolve Studio action: {action}")
 
@@ -703,6 +967,8 @@ class ResolveBridgeClient:
         self,
         output_file: Path,
         with_stills_and_luts: bool = True,
+        save_first: bool = True,
+        project_name: str = "",
         timeout_s: float = 30.0,
     ) -> dict[str, Any]:
         return self.send_command(
@@ -710,6 +976,198 @@ class ResolveBridgeClient:
             {
                 "output_file": str(Path(output_file).resolve()),
                 "with_stills_and_luts": bool(with_stills_and_luts),
+                "save_first": bool(save_first),
+                "project_name": project_name,
             },
             timeout_s=timeout_s,
         )
+
+    def list_projects(
+        self,
+        database_name: str = "",
+        database_type: str = "",
+        folder_path: str = "",
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        return self.send_command(
+            "list_projects",
+            {
+                "database_name": database_name,
+                "database_type": database_type,
+                "folder_path": folder_path,
+            },
+            timeout_s=timeout_s,
+        )
+
+    def open_project(
+        self,
+        project_name: str,
+        *,
+        database_name: str = "",
+        database_type: str = "",
+        folder_path: str = "",
+        create_if_missing: bool = False,
+        seed_drp: Optional[Path] = None,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        return self.send_command(
+            "open_project",
+            {
+                "project_name": project_name.strip(),
+                "database_name": database_name.strip(),
+                "database_type": database_type.strip(),
+                "folder_path": folder_path.replace("\\", "/").strip("/"),
+                "create_if_missing": bool(create_if_missing),
+                "seed_drp": str(Path(seed_drp).resolve()) if seed_drp else "",
+            },
+            timeout_s=timeout_s,
+        )
+
+    def create_project(
+        self,
+        project_name: str,
+        *,
+        database_name: str = "",
+        database_type: str = "",
+        folder_path: str = "",
+        seed_drp: Optional[Path] = None,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        return self.send_command(
+            "create_project",
+            {
+                "project_name": project_name.strip(),
+                "database_name": database_name.strip(),
+                "database_type": database_type.strip(),
+                "folder_path": folder_path.replace("\\", "/").strip("/"),
+                "seed_drp": str(Path(seed_drp).resolve()) if seed_drp else "",
+            },
+            timeout_s=timeout_s,
+        )
+
+    def import_project_drp(
+        self,
+        drp_path: Path,
+        project_name: str,
+        *,
+        database_name: str = "",
+        database_type: str = "",
+        folder_path: str = "",
+        open_after: bool = True,
+        timeout_s: float = 45.0,
+    ) -> dict[str, Any]:
+        return self.send_command(
+            "import_project_drp",
+            {
+                "drp_path": str(Path(drp_path).resolve()),
+                "project_name": project_name.strip(),
+                "database_name": database_name.strip(),
+                "database_type": database_type.strip(),
+                "folder_path": folder_path.replace("\\", "/").strip("/"),
+                "open_after": bool(open_after),
+            },
+            timeout_s=timeout_s,
+        )
+
+    def write_pending_open(self, payload: dict[str, Any]) -> Path:
+        data = dict(payload)
+        data.setdefault("ts", time.time())
+        tmp = self.pending_open_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.pending_open_path)
+        return self.pending_open_path
+
+    def read_pending_open(self) -> Optional[dict[str, Any]]:
+        if not self.pending_open_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.pending_open_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return raw if isinstance(raw, dict) else None
+
+    def clear_pending_open(self) -> None:
+        try:
+            self.pending_open_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def launch_resolve_app(self, executable_override: str = "") -> Path:
+        """Launches the DaVinci Resolve application directly (never passing a .drp CLI argument)."""
+        prof = self.hub.get_software_profile("resolve")
+        exe_str = executable_override.strip() or prof.executable.strip()
+        exe_path = Path(exe_str).expanduser() if exe_str else detect_resolve_executable()
+        if exe_path is None or not exe_path.is_file():
+            raise FileNotFoundError(
+                "DaVinci Resolve executable was not found. Configure it under Integrations → DaVinci Resolve."
+            )
+        subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent))
+        return exe_path
+
+    def open_or_stage_project(
+        self,
+        project_name: str,
+        *,
+        database_name: str = "",
+        database_type: str = "",
+        folder_path: str = "",
+        create_if_missing: bool = False,
+        seed_drp: Optional[Path] = None,
+        latest_drp: Optional[Path] = None,
+        launch_if_offline: bool = True,
+        wait_studio_s: float = 0.0,
+    ) -> dict[str, Any]:
+        """Opens the linked Resolve project live if connected, or stages pending_open.json and launches Resolve."""
+        if self.is_connected():
+            res = self.open_project(
+                project_name,
+                database_name=database_name,
+                database_type=database_type,
+                folder_path=folder_path,
+                create_if_missing=create_if_missing,
+                seed_drp=seed_drp,
+            )
+            if res.get("opened"):
+                self.clear_pending_open()
+            return {"mode": "live", **res}
+
+        pending_payload = {
+            "action": "open_project",
+            "project_name": project_name.strip(),
+            "database_name": database_name.strip(),
+            "database_type": database_type.strip(),
+            "folder_path": folder_path.replace("\\", "/").strip("/"),
+            "create_if_missing": bool(create_if_missing),
+            "seed_drp": str(Path(seed_drp).resolve()) if seed_drp else "",
+            "latest_drp": str(Path(latest_drp).resolve()) if latest_drp else "",
+        }
+        self.write_pending_open(pending_payload)
+
+        launched_exe = ""
+        if launch_if_offline:
+            launched_exe = str(self.launch_resolve_app())
+
+        if wait_studio_s > 0 and self.allow_studio_api:
+            deadline = time.monotonic() + wait_studio_s
+            while time.monotonic() < deadline:
+                if self.is_connected():
+                    res = self.open_project(
+                        project_name,
+                        database_name=database_name,
+                        database_type=database_type,
+                        folder_path=folder_path,
+                        create_if_missing=create_if_missing,
+                        seed_drp=seed_drp,
+                    )
+                    if res.get("opened"):
+                        self.clear_pending_open()
+                    return {"mode": "live_after_launch", "launched_executable": launched_exe, **res}
+                time.sleep(0.5)
+
+        return {
+            "mode": "staged_pending",
+            "opened": False,
+            "project_name": project_name.strip(),
+            "pending_file": str(self.pending_open_path),
+            "launched_executable": launched_exe,
+        }

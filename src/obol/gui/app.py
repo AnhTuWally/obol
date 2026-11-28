@@ -41,10 +41,25 @@ from PySide6.QtWidgets import (
 )
 
 from obol.core.hub import ObolHub
-from obol.core.models import ComponentSnapshot, VaultStatus
-from obol.core.storage import Reconciler, discover_project_components, load_component_snapshot, save_component_snapshot
+from obol.core.models import ComponentSnapshot, VaultStatus, VersionBundle
+from obol.core.storage import (
+    Reconciler,
+    discover_project_components,
+    load_component_snapshot,
+    order_tree_paths,
+    save_component_snapshot,
+)
 from obol.core.sync import SyncEngine
 from obol.core.workspace import ObolWorkspace
+from obol.gui.component_tree import (
+    COLOR_ROLE,
+    ICON_ROLE,
+    KIND_ROLE,
+    PATH_ROLE,
+    ComponentAppearanceDialog,
+    ComponentColorDelegate,
+    ComponentTreeWidget,
+)
 from obol.gui.components import (
     ShortcutsDialog,
     attach_search_icon,
@@ -67,12 +82,16 @@ from obol.gui.dialogs import (
 )
 from obol.gui.drop_widgets import DropTreeWidget, install_tab_hover_switch
 from obol.gui.filmcraft_dialogs import FilmCraftExportPublishDialog, FilmCraftImportDialog
-from obol.gui.icons import get_icon
+from obol.gui.icons import APP_ICON_SENTINEL, get_icon, resolve_component_icon
 from obol.gui.integrations_dialog import IntegrationsManagerDialog
 from obol.gui.media_manager_dialog import DCCMediaManagerDialog
 from obol.gui.metadata_widgets import CustomMetadataEditor
 from obol.gui.reaper_dialogs import ReaperExportPublishDialog, ReaperImportDialog
-from obol.gui.resolve_dialogs import ResolveExportPublishDialog
+from obol.gui.resolve_dialogs import (
+    ResolveExportPublishDialog,
+    ResolveProjectLinkDialog,
+    ResolveRestoreSnapshotDialog,
+)
 from obol.gui.software_icons import get_software_icon, resolve_software_icon
 from obol.gui.theme import apply_studio_dark_theme
 from obol.gui.tokens import (
@@ -237,6 +256,14 @@ class ObolMainWindow(QMainWindow):
         new_proj_top_btn.clicked.connect(self.open_new_project_wizard)
         top_layout.addWidget(new_proj_top_btn)
 
+        self.projects_mgr_btn = QPushButton("Projects")
+        self.projects_mgr_btn.setObjectName("SubtleToolButton")
+        self.projects_mgr_btn.setIcon(get_icon("layers", "#d4d4d8", ICON_SM))
+        self.projects_mgr_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.projects_mgr_btn.setToolTip("Manage, archive, un-archive, or delete projects (Ctrl+Shift+P)")
+        self.projects_mgr_btn.clicked.connect(lambda: self.open_projects_and_vault_dialog(expand_storage=False))
+        top_layout.addWidget(self.projects_mgr_btn)
+
         top_layout.addStretch(1)
 
         self.fast_drop_btn = QPushButton()
@@ -301,6 +328,24 @@ class ObolMainWindow(QMainWindow):
 
         root_layout.addWidget(top_bar)
 
+        # ---------------- Archived Project Notice Banner ----------------
+        self.archived_banner = QFrame()
+        self.archived_banner.setObjectName("ArchivedBanner")
+        ab_layout = QHBoxLayout(self.archived_banner)
+        ab_layout.setContentsMargins(14, 6, 14, 6)
+        ab_layout.setSpacing(10)
+        self.archived_banner_label = QLabel("This project is archived (hidden from the active project switcher).")
+        self.archived_banner_label.setObjectName("ArchivedBannerText")
+        self.unarchive_active_btn = QPushButton("Un-archive Project")
+        self.unarchive_active_btn.setObjectName("SubtleToolButton")
+        self.unarchive_active_btn.setIcon(get_icon("archive_restore", "#fef3c7", ICON_SM))
+        self.unarchive_active_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.unarchive_active_btn.clicked.connect(self._unarchive_active_project)
+        ab_layout.addWidget(self.archived_banner_label, 1)
+        ab_layout.addWidget(self.unarchive_active_btn)
+        self.archived_banner.hide()
+        root_layout.addWidget(self.archived_banner)
+
         # ---------------- Central Stack: Welcome Empty State vs 3-Pane Workspace ----------------
         self.central_stack = QStackedWidget()
         self.central_stack.addWidget(self._build_welcome_page())
@@ -338,8 +383,9 @@ class ObolMainWindow(QMainWindow):
         self.comp_filter_edit.textChanged.connect(self._filter_component_tree)
         p1_layout.addWidget(self.comp_filter_edit)
 
-        self.component_tree = DropTreeWidget()
-        self.component_tree.setAcceptDrops(False)
+        self.component_tree = ComponentTreeWidget()
+        self.component_tree.setItemDelegate(ComponentColorDelegate(self.component_tree))
+        self.component_tree.setIconSize(QSize(16, 16))
         self.component_tree.setIndentation(14)
         self.component_tree.setHeaderLabels(["Component", "App"])
         self.component_tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
@@ -348,6 +394,7 @@ class ObolMainWindow(QMainWindow):
         self.component_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.component_tree.customContextMenuRequested.connect(self._ctx_component_tree)
         self.component_tree.currentItemChanged.connect(self._on_component_tree_selected)
+        self.component_tree.orderChanged.connect(self._on_component_order_changed)
         p1_layout.addWidget(self.component_tree, 1)
 
         # Hidden legacy label kept for compatibility; Vault status lives cleanly in bottom status pill
@@ -409,6 +456,8 @@ class ObolMainWindow(QMainWindow):
         act_c_open.triggered.connect(self._open_active_component_folder)
         act_c_copy = comp_menu.addAction("Copy Component Folder Path")
         act_c_copy.triggered.connect(self._copy_active_component_path)
+        act_c_app = comp_menu.addAction("Customize Icon && Colour…")
+        act_c_app.triggered.connect(lambda: self._customize_component_appearance(self.active_component_path) if self.active_component_path else None)
         act_c_cap = comp_menu.addAction("Capture as Component Template…")
         act_c_cap.triggered.connect(lambda: self._capture_component_as_template(self.active_component_path) if self.active_component_path else None)
         comp_menu.addSeparator()
@@ -445,14 +494,47 @@ class ObolMainWindow(QMainWindow):
         ing_work_btn.setToolTip("Ingest an external file or folder bundle as the next working version (Ctrl+I)")
         ing_work_btn.clicked.connect(self._action_ingest_working_file)
         w_top.addWidget(ing_work_btn)
-        vup_btn = QPushButton("Version Up")
-        vup_btn.setObjectName("PrimaryButton")
-        vup_btn.setIcon(get_icon("version_up", "#ffffff", ICON_SM))
-        vup_btn.setIconSize(QSize(ICON_SM, ICON_SM))
-        vup_btn.setToolTip("Create next working/vNNN/ immediately (Ctrl+U)")
-        vup_btn.clicked.connect(lambda: self._action_version_up_working())
-        w_top.addWidget(vup_btn)
+        self.working_vup_btn = QPushButton("Version Up")
+        self.working_vup_btn.setObjectName("PrimaryButton")
+        self.working_vup_btn.setIcon(get_icon("version_up", "#ffffff", ICON_SM))
+        self.working_vup_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.working_vup_btn.setToolTip("Create next working/vNNN/ immediately (Ctrl+U)")
+        self.working_vup_btn.clicked.connect(lambda: self._action_version_up_working())
+        w_top.addWidget(self.working_vup_btn)
         w_layout.addLayout(w_top)
+
+        # DaVinci Resolve Live Project Banner (visible only on resolve components)
+        self.resolve_project_banner = QFrame()
+        self.resolve_project_banner.setObjectName("PanelCard")
+        self.resolve_project_banner.setVisible(False)
+        rb_layout = QHBoxLayout(self.resolve_project_banner)
+        rb_layout.setContentsMargins(10, 8, 10, 8)
+        rb_layout.setSpacing(8)
+        rb_info = QVBoxLayout()
+        rb_info.setSpacing(2)
+        self.resolve_banner_title = QLabel("<b>Resolve Project:</b> Not linked")
+        self.resolve_banner_sub = QLabel("Link a DaVinci Resolve Project Library entry for consistent 1-click open & .drp snapshots.")
+        self.resolve_banner_sub.setObjectName("MutedText")
+        rb_info.addWidget(self.resolve_banner_title)
+        rb_info.addWidget(self.resolve_banner_sub)
+        rb_layout.addLayout(rb_info, 1)
+
+        self.resolve_banner_status_pill = QLabel("Not Linked")
+        self.resolve_banner_status_pill.setObjectName("StatusPillLocal")
+        rb_layout.addWidget(self.resolve_banner_status_pill)
+
+        self.resolve_open_btn = QPushButton("Open in Resolve")
+        self.resolve_open_btn.setObjectName("PrimaryButton")
+        self.resolve_open_btn.clicked.connect(self._action_open_resolve_project)
+        rb_layout.addWidget(self.resolve_open_btn)
+
+        self.resolve_link_btn = QPushButton("Link / Create…")
+        self.resolve_link_btn.setObjectName("SubtleToolButton")
+        self.resolve_link_btn.clicked.connect(self._action_link_resolve_project)
+        rb_layout.addWidget(self.resolve_link_btn)
+        # Note: snapshotting is done by the Working tab's main button (relabelled "Snapshot .drp"
+        # for Resolve components), so the banner doesn't repeat it.
+        w_layout.addWidget(self.resolve_project_banner)
 
         self.working_list = DropTreeWidget()
         self.working_list.setRootIsDecorated(False)
@@ -1060,7 +1142,7 @@ class ObolMainWindow(QMainWindow):
         self.vault_status_pill.setObjectName("StatusPillLocal")
         self.vault_status_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.vault_status_pill.setToolTip("Click to manage Projects & Server Vault")
-        self.vault_status_pill.clicked.connect(self.open_projects_and_vault_dialog)
+        self.vault_status_pill.clicked.connect(lambda: self.open_projects_and_vault_dialog(expand_storage=True))
 
         sb_layout.addWidget(self.client_root_btn)
         sb_layout.addWidget(self.status_feedback_label, 1)
@@ -1107,6 +1189,12 @@ class ObolMainWindow(QMainWindow):
         sub.setWordWrap(True)
         c_layout.addWidget(sub)
 
+        self.welcome_archived_hint = QLabel("")
+        self.welcome_archived_hint.setObjectName("WarningText")
+        self.welcome_archived_hint.setWordWrap(True)
+        self.welcome_archived_hint.hide()
+        c_layout.addWidget(self.welcome_archived_hint)
+
         btns = QHBoxLayout()
         create_btn = QPushButton("New Project…")
         create_btn.setObjectName("PrimaryButton")
@@ -1115,8 +1203,8 @@ class ObolMainWindow(QMainWindow):
         create_btn.clicked.connect(self.open_new_project_wizard)
         reg_btn = QPushButton("Register Existing Project Folder…")
         reg_btn.clicked.connect(self._register_existing_project_shortcut)
-        vault_btn = QPushButton("Projects && Vault…")
-        vault_btn.clicked.connect(self.open_projects_and_vault_dialog)
+        vault_btn = QPushButton("Manage Projects…")
+        vault_btn.clicked.connect(lambda: self.open_projects_and_vault_dialog(expand_storage=False))
         btns.addWidget(create_btn)
         btns.addWidget(reg_btn)
         btns.addWidget(vault_btn)
@@ -1232,6 +1320,7 @@ class ObolMainWindow(QMainWindow):
 
     def _install_shortcuts(self) -> None:
         QShortcut(QKeySequence("Ctrl+N"), self, activated=self.open_new_project_wizard)
+        QShortcut(QKeySequence("Ctrl+Shift+P"), self, activated=lambda: self.open_projects_and_vault_dialog(expand_storage=False))
         QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self._prompt_add_component)
         QShortcut(QKeySequence("Ctrl+U"), self, activated=lambda: self._action_version_up_working())
         QShortcut(QKeySequence("Ctrl+Shift+S"), self, activated=self._shortcut_reaper_increment_save)
@@ -1246,6 +1335,10 @@ class ObolMainWindow(QMainWindow):
         QShortcut(QKeySequence("F5"), self, activated=self._action_refresh_and_reconcile)
         QShortcut(QKeySequence("Delete"), self, activated=self._action_delete_focused_widget)
         QShortcut(QKeySequence("Ctrl+/"), self, activated=self.open_shortcuts_dialog)
+        sc_up = QShortcut(QKeySequence("Alt+Up"), self.component_tree, activated=self._shortcut_move_component_up)
+        sc_up.setContext(Qt.ShortcutContext.WidgetShortcut)
+        sc_down = QShortcut(QKeySequence("Alt+Down"), self.component_tree, activated=self._shortcut_move_component_down)
+        sc_down.setContext(Qt.ShortcutContext.WidgetShortcut)
 
     def _shortcut_reaper_increment_save(self) -> None:
         is_reaper_comp = bool(self.active_snapshot and self.active_snapshot.software == "reaper")
@@ -1367,6 +1460,7 @@ class ObolMainWindow(QMainWindow):
             self.resolve_status_pill.setText(f"Resolve: {mode_txt}")
         else:
             self.resolve_status_pill.setText("Resolve: Offline")
+        self._refresh_resolve_project_banner(state=rst)
 
         fst = self.filmcraft_bridge.get_state(query_live=False)
         if fst.connected:
@@ -1458,24 +1552,44 @@ class ObolMainWindow(QMainWindow):
             self.vault_status_label.setText("Mode: Standalone Local")
         _repolish(self.vault_status_pill)
 
-        projects = self.hub.list_projects()
+        active_projects = self.hub.list_active_projects()
+        archived_projects = self.hub.list_archived_projects()
+
+        # If the user explicitly opened an archived project via Project Manager, keep it accessible in the combo
+        explicit_entry = self.hub.get_project(self.active_project_name) if self.active_project_name else None
+        combo_projects = list(active_projects)
+        if explicit_entry is not None and explicit_entry.archived:
+            combo_projects.append(explicit_entry)
+
         self.project_combo.blockSignals(True)
         self.project_combo.clear()
-        for p in projects:
+        for p in combo_projects:
             self.project_combo.addItem(p.name)
         if self.active_project_name and self.project_combo.findText(self.active_project_name) >= 0:
             self.project_combo.setCurrentText(self.active_project_name)
         elif self.hub.config.last_active_project and self.project_combo.findText(self.hub.config.last_active_project) >= 0:
             self.active_project_name = self.hub.config.last_active_project
             self.project_combo.setCurrentText(self.active_project_name)
-        elif projects:
-            self.active_project_name = projects[0].name
+        elif active_projects:
+            self.active_project_name = active_projects[0].name
             self.project_combo.setCurrentText(self.active_project_name)
         else:
             self.active_project_name = ""
         self.project_combo.blockSignals(False)
 
-        if self.active_project_name:
+        if hasattr(self, "welcome_archived_hint"):
+            if not active_projects and archived_projects:
+                noun = "project" if len(archived_projects) == 1 else "projects"
+                self.welcome_archived_hint.setText(
+                    f"You have {len(archived_projects)} archived {noun}. "
+                    "Open Manage Projects to un-archive one or create a new project."
+                )
+                self.welcome_archived_hint.show()
+            else:
+                self.welcome_archived_hint.hide()
+
+        active_entry = self.hub.get_project(self.active_project_name) if self.active_project_name else None
+        if self.active_project_name and active_entry is not None and not active_entry.archived:
             self.hub.set_last_active_project(self.active_project_name)
 
         self._load_active_project()
@@ -1574,6 +1688,7 @@ class ObolMainWindow(QMainWindow):
         self.workspace_stack.setCurrentIndex(0)
         if not self.active_project_name:
             self.active_project_root = None
+            self.archived_banner.hide()
             self.active_path_btn.setText("No project loaded")
             self.active_path_label.setText("No project loaded — click '+ New Project' to create one")
             self.cred_btn.setEnabled(False)
@@ -1584,10 +1699,17 @@ class ObolMainWindow(QMainWindow):
         entry = self.hub.get_project(self.active_project_name)
         if not entry:
             self.active_project_root = None
+            self.archived_banner.hide()
             self.cred_btn.setEnabled(False)
             self.central_stack.setCurrentIndex(0)
             self._clear_component_triad()
             return
+
+        self.archived_banner.setVisible(bool(entry.archived))
+        if entry.archived:
+            self.archived_banner_label.setText(
+                f"Project '{entry.name}' is archived (hidden from the active project switcher)."
+            )
 
         self.cred_btn.setEnabled(True)
         self.central_stack.setCurrentIndex(1)
@@ -1596,19 +1718,73 @@ class ObolMainWindow(QMainWindow):
             self.sync.sync_metadata(entry.name)
 
         components = discover_project_components(self.active_project_root)
-        group_cache: dict[str, QTreeWidgetItem] = {}
-        first_item: Optional[QTreeWidgetItem] = None
+        proj_cfg = self.workspace.load_project_config(self.active_project_root)
+        snapshots: dict[str, ComponentSnapshot] = {
+            comp: load_component_snapshot(self.active_project_root, comp)
+            for comp in components
+        }
+
+        # Build parent -> children adjacency map so groups and components interleave in custom order
+        children_by_parent: dict[str, set[str]] = {"": set()}
+        group_paths: set[str] = set()
         for comp in components:
-            snap = load_component_snapshot(self.active_project_root, comp)
-            parent_node, leaf_name = self._build_nested_tree_parent(self.component_tree, comp, group_cache, "group")
-            item = QTreeWidgetItem(parent_node, [leaf_name, snap.software])
-            item.setData(0, Qt.ItemDataRole.UserRole, comp)
-            item.setData(0, Qt.ItemDataRole.UserRole + 1, "component")
-            item.setFont(1, self._mono_font)
-            item.setForeground(1, QColor("#71717a"))
-            item.setToolTip(0, comp)
-            if first_item is None or comp == self.active_component_path:
-                first_item = item
+            parts = [p for p in comp.split("/") if p]
+            parent_key = ""
+            for depth in range(len(parts) - 1):
+                g_path = "/".join(parts[: depth + 1])
+                group_paths.add(g_path)
+                children_by_parent.setdefault(parent_key, set()).add(g_path)
+                children_by_parent.setdefault(g_path, set())
+                parent_key = g_path
+            children_by_parent.setdefault(parent_key, set()).add(comp)
+
+        first_item: Optional[QTreeWidgetItem] = None
+
+        def _populate_level(parent_widget: QTreeWidget | QTreeWidgetItem, parent_key: str) -> None:
+            nonlocal first_item
+            raw_children = list(children_by_parent.get(parent_key, set()))
+            ordered_children = order_tree_paths(raw_children, proj_cfg.component_order)
+            for path in ordered_children:
+                leaf_name = path.split("/")[-1]
+                if path in group_paths and path not in snapshots:
+                    g_item = QTreeWidgetItem(parent_widget, [f"{leaf_name}/", ""])
+                    g_item.setData(0, PATH_ROLE, path)
+                    g_item.setData(0, KIND_ROLE, "group")
+                    font = g_item.font(0)
+                    font.setBold(True)
+                    g_item.setFont(0, font)
+                    g_item.setForeground(0, QColor("#a1a1aa"))
+                    g_style = proj_cfg.group_styles.get(path, {})
+                    g_icon_spec = str(g_style.get("icon", "") or "")
+                    g_color = str(g_style.get("color", "") or "")
+                    g_item.setData(0, COLOR_ROLE, g_color)
+                    g_item.setData(0, ICON_ROLE, g_icon_spec)
+                    g_item.setIcon(
+                        0,
+                        resolve_component_icon(
+                            g_icon_spec,
+                            g_color,
+                            is_group=True,
+                            project_root=self.active_project_root,
+                            size=15,
+                        ),
+                    )
+                    _populate_level(g_item, path)
+                elif path in snapshots:
+                    snap = snapshots[path]
+                    item = QTreeWidgetItem(parent_widget, [leaf_name, snap.software])
+                    item.setData(0, PATH_ROLE, path)
+                    item.setData(0, KIND_ROLE, "component")
+                    item.setData(0, COLOR_ROLE, snap.color)
+                    item.setData(0, ICON_ROLE, snap.icon)
+                    item.setIcon(0, self._resolve_component_tree_icon(path, snap))
+                    item.setFont(1, self._mono_font)
+                    item.setForeground(1, QColor("#71717a"))
+                    item.setToolTip(0, path)
+                    if first_item is None or path == self.active_component_path:
+                        first_item = item
+
+        _populate_level(self.component_tree, "")
 
         self.component_tree.expandAll()
         if self.comp_filter_edit.text().strip():
@@ -1620,6 +1796,147 @@ class ObolMainWindow(QMainWindow):
             self.active_path_btn.setText(f"📁 {self.active_project_root}")
             self.active_path_label.setText(str(self.active_project_root))
             self._clear_component_triad()
+
+    def _component_sample_file(self, comp_path: str, snap: ComponentSnapshot) -> Optional[Path]:
+        if not self.active_project_root or not snap.working_versions:
+            return None
+        latest = snap.working_versions[-1]
+        if not latest.primary_file:
+            return None
+        cand = self.active_project_root / comp_path / latest.primary_file
+        return cand if cand.is_file() else None
+
+    def _resolve_component_tree_icon(self, comp_path: str, snap: ComponentSnapshot) -> Any:
+        prof = self.hub.get_software_profile(snap.software)
+        sample_file = self._component_sample_file(comp_path, snap)
+        return resolve_component_icon(
+            snap.icon,
+            snap.color,
+            is_group=False,
+            software_profile=prof,
+            sample_file=sample_file,
+            project_root=self.active_project_root,
+            size=16,
+        )
+
+    def _update_breadcrumb_icon(self, snap: Optional[ComponentSnapshot]) -> None:
+        if snap is not None and (snap.icon or snap.color):
+            icon = self._resolve_component_tree_icon(snap.component_path, snap)
+            if not icon.isNull():
+                self.comp_breadcrumb_btn.setIcon(icon)
+                return
+        self.comp_breadcrumb_btn.setIcon(get_icon("folder", TEXT_MUTED, ICON_SM))
+
+    def _find_group_tree_item(self, group_prefix: str) -> Optional[QTreeWidgetItem]:
+        def _visit(item: QTreeWidgetItem) -> Optional[QTreeWidgetItem]:
+            if item.data(0, KIND_ROLE) == "group" and item.data(0, PATH_ROLE) == group_prefix:
+                return item
+            for idx in range(item.childCount()):
+                found = _visit(item.child(idx))
+                if found is not None:
+                    return found
+            return None
+
+        for i in range(self.component_tree.topLevelItemCount()):
+            res = _visit(self.component_tree.topLevelItem(i))
+            if res is not None:
+                return res
+        return None
+
+    def _on_component_order_changed(self, ordered_paths: list[str]) -> None:
+        if not self.active_project_root:
+            return
+        self.workspace.set_component_order(self.active_project_root, ordered_paths)
+        self.show_status_message("✓ Saved component order")
+
+    def _reset_component_order(self) -> None:
+        if not self.active_project_root:
+            return
+        self.workspace.set_component_order(self.active_project_root, [])
+        self._load_active_project()
+        self.show_status_message("✓ Reset component order to A–Z")
+
+    def _shortcut_move_component_up(self) -> None:
+        self.component_tree.move_item_up()
+
+    def _shortcut_move_component_down(self) -> None:
+        self.component_tree.move_item_down()
+
+    def _customize_component_appearance(self, comp_path: str) -> None:
+        if not self.active_project_root or not comp_path:
+            return
+        snap = load_component_snapshot(self.active_project_root, comp_path)
+        prof = self.hub.get_software_profile(snap.software)
+        sample_file = self._component_sample_file(comp_path, snap)
+        dlg = ComponentAppearanceDialog(
+            self,
+            display_name=comp_path.split("/")[-1],
+            initial_icon=snap.icon,
+            initial_color=snap.color,
+            is_group=False,
+            software_label=snap.software,
+            software_profile=prof,
+            sample_file=sample_file,
+            project_root=self.active_project_root,
+        )
+        if dlg.exec() != ComponentAppearanceDialog.DialogCode.Accepted:
+            return
+        new_icon, new_color = dlg.get_values()
+        updated = self.workspace.set_component_appearance(
+            self.active_project_root,
+            comp_path,
+            icon=new_icon,
+            color=new_color,
+        )
+        tree_item = self._find_component_tree_item(comp_path)
+        if tree_item is not None:
+            tree_item.setData(0, COLOR_ROLE, updated.color)
+            tree_item.setData(0, ICON_ROLE, updated.icon)
+            tree_item.setIcon(0, self._resolve_component_tree_icon(comp_path, updated))
+            self.component_tree.viewport().update()
+        if comp_path == self.active_component_path:
+            self.active_snapshot = updated
+            self._update_breadcrumb_icon(updated)
+        self.show_status_message(f"✓ Updated appearance for '{comp_path}'")
+
+    def _customize_group_appearance(self, group_prefix: str) -> None:
+        if not self.active_project_root or not group_prefix:
+            return
+        proj_cfg = self.workspace.load_project_config(self.active_project_root)
+        cur_style = proj_cfg.group_styles.get(group_prefix, {})
+        dlg = ComponentAppearanceDialog(
+            self,
+            display_name=group_prefix.split("/")[-1],
+            initial_icon=str(cur_style.get("icon", "") or ""),
+            initial_color=str(cur_style.get("color", "") or ""),
+            is_group=True,
+            project_root=self.active_project_root,
+        )
+        if dlg.exec() != ComponentAppearanceDialog.DialogCode.Accepted:
+            return
+        new_icon, new_color = dlg.get_values()
+        self.workspace.set_group_appearance(
+            self.active_project_root,
+            group_prefix,
+            icon=new_icon,
+            color=new_color,
+        )
+        tree_item = self._find_group_tree_item(group_prefix)
+        if tree_item is not None:
+            tree_item.setData(0, COLOR_ROLE, new_color)
+            tree_item.setData(0, ICON_ROLE, new_icon)
+            tree_item.setIcon(
+                0,
+                resolve_component_icon(
+                    new_icon,
+                    new_color,
+                    is_group=True,
+                    project_root=self.active_project_root,
+                    size=15,
+                ),
+            )
+            self.component_tree.viewport().update()
+        self.show_status_message(f"✓ Updated appearance for group '{group_prefix}/'")
 
     def _filter_component_tree(self, text: str) -> None:
         needle = text.strip().lower()
@@ -1772,6 +2089,7 @@ class ObolMainWindow(QMainWindow):
         snap = load_component_snapshot(self.active_project_root, self.active_component_path)
         self.active_snapshot = snap
         self.comp_breadcrumb_btn.setText(self.active_component_path.replace("/", " / "))
+        self._update_breadcrumb_icon(snap)
 
         self.insp_software_combo.blockSignals(True)
         sw_idx = self.insp_software_combo.findData(snap.software)
@@ -1782,6 +2100,21 @@ class ObolMainWindow(QMainWindow):
         self.insp_software_combo.blockSignals(False)
         self._update_software_exe_hint(snap.software)
         self._sync_software_action_visibility(snap.software)
+        self._refresh_resolve_project_banner()
+        if snap.software == "resolve":
+            self.working_vup_btn.setText("Snapshot .drp")
+            self.working_vup_btn.setToolTip("Save active Resolve project and export a versioned .drp snapshot into working/vNNN/ (Ctrl+U)")
+            self.working_list.set_empty_placeholder(
+                "No .drp snapshots yet",
+                "Link a Resolve project above, then click 'Snapshot .drp' or drop a .drp file here",
+            )
+        else:
+            self.working_vup_btn.setText("Version Up")
+            self.working_vup_btn.setToolTip("Create next working/vNNN/ immediately (Ctrl+U)")
+            self.working_list.set_empty_placeholder(
+                "No working versions yet",
+                "Click 'Version Up' or drop project files/folders here",
+            )
 
         # Populate Working tab (multi-column)
         prev_working_ver = self._selected_working_version()
@@ -2199,10 +2532,22 @@ class ObolMainWindow(QMainWindow):
                 bundle = next((v for v in snap.working_versions if v.version == ver), None) if ver is not None else None
                 if bundle is None:
                     self._insp_target_ctx = None
-                    self.selected_item_label.setText("No working version selected")
-                    self.insp_lineage_label.setText("Click 'Version Up' or drop files to create working/v001/")
+                    if snap.software == "resolve":
+                        rlink = snap.resolve_link
+                        if rlink and rlink.project_name:
+                            self.selected_item_label.setText(f"Resolve Project: {rlink.project_name}")
+                            self.insp_lineage_label.setText("Live Resolve Project Library entry • No .drp snapshots yet")
+                            self.launch_btn.setText("Open in Resolve")
+                        else:
+                            self.selected_item_label.setText("No Resolve project linked")
+                            self.insp_lineage_label.setText("Link or create a Resolve project to open it consistently from Obol")
+                            self.launch_btn.setText("Link & Open in Resolve")
+                        self.launch_btn.setEnabled(True)
+                    else:
+                        self.selected_item_label.setText("No working version selected")
+                        self.insp_lineage_label.setText("Click 'Version Up' or drop files to create working/v001/")
+                        self.launch_btn.setEnabled(False)
                     self._clear_inspector_metadata_fields(suggested_keys)
-                    self.launch_btn.setEnabled(False)
                     self.pub_from_working_btn.setEnabled(False)
                     self.save_seed_btn.setEnabled(False)
                     self.delete_selected_btn.setEnabled(bool(self.active_component_path))
@@ -2218,7 +2563,10 @@ class ObolMainWindow(QMainWindow):
                     self.insp_custom_meta.set_enabled_editing(True)
                     self.save_meta_btn.setEnabled(True)
                     self.launch_btn.setEnabled(True)
-                    self.launch_btn.setText(f"Open {bundle.version_label} in {prof.display_name}")
+                    if snap.software == "resolve":
+                        self.launch_btn.setText("Open in Resolve")
+                    else:
+                        self.launch_btn.setText(f"Open {bundle.version_label} in {prof.display_name}")
                     self.pub_from_working_btn.setEnabled(True)
                     self.pub_from_working_btn.setText(f"Publish from {bundle.version_label}…")
                     self.save_seed_btn.setEnabled(True)
@@ -2477,10 +2825,12 @@ class ObolMainWindow(QMainWindow):
         self._sync_software_action_visibility(sw_key)
         self._refresh_launch_btn_icon()
 
-        # Update software badge in component_tree immediately
+        # Update software badge (and @app icon if used) in component_tree immediately
         def _update_tree_item(item: QTreeWidgetItem) -> bool:
             if item.data(0, Qt.ItemDataRole.UserRole + 1) == "component" and item.data(0, Qt.ItemDataRole.UserRole) == self.active_component_path:
                 item.setText(1, sw_key)
+                if self.active_snapshot and self.active_snapshot.icon == APP_ICON_SENTINEL:
+                    item.setIcon(0, self._resolve_component_tree_icon(self.active_component_path, self.active_snapshot))
                 return True
             for i in range(item.childCount()):
                 if _update_tree_item(item.child(i)):
@@ -2490,6 +2840,8 @@ class ObolMainWindow(QMainWindow):
         for i in range(self.component_tree.topLevelItemCount()):
             if _update_tree_item(self.component_tree.topLevelItem(i)):
                 break
+        if self.active_snapshot and self.active_snapshot.icon == APP_ICON_SENTINEL:
+            self._update_breadcrumb_icon(self.active_snapshot)
 
         self._sync_inspector_to_active_tab()
         self.show_status_message(f"✓ Bound '{self.active_component_path}' to {sw_key}")
@@ -2950,6 +3302,8 @@ class ObolMainWindow(QMainWindow):
                 software_override=str(vals["software_override"]),
                 seed_initial_working=bool(vals["seed_initial_working"]),
                 seed_override=str(seed_override) if seed_override else None,
+                icon=str(vals.get("icon") or ""),
+                color=str(vals.get("color") or ""),
             )
             self.active_component_path = cpath
             self._load_active_project()
@@ -2957,6 +3311,9 @@ class ObolMainWindow(QMainWindow):
 
     def _action_version_up_working(self, source_version: Optional[int] = None) -> None:
         if not self.active_project_root or not self.active_component_path:
+            return
+        if self.active_snapshot and self.active_snapshot.software == "resolve":
+            self._action_resolve_snapshot_drp()
             return
         self._flush_pending_metadata_if_autosave()
         src_v = source_version if source_version is not None else self._selected_working_version()
@@ -3393,6 +3750,9 @@ class ObolMainWindow(QMainWindow):
 
     def _action_launch_working(self, version: Optional[int] = None, new_tab: bool = False) -> None:
         if not self.active_project_root or not self.active_component_path:
+            return
+        if self.active_snapshot and self.active_snapshot.software == "resolve":
+            self._action_open_resolve_project()
             return
         ver = version if version is not None else self._selected_working_version()
         if (
@@ -3952,6 +4312,291 @@ class ObolMainWindow(QMainWindow):
         mode = "timeline" if append_to_timeline else "media_pool"
         self._dispatch_send_to_dcc("resolve", paths, mode_id=mode)
 
+    def _refresh_resolve_project_banner(self, state: Optional[Any] = None) -> None:
+        if not hasattr(self, "resolve_project_banner"):
+            return
+        snap = self.active_snapshot
+        if snap is None or snap.software != "resolve":
+            self.resolve_project_banner.setVisible(False)
+            return
+
+        self.resolve_project_banner.setVisible(True)
+        link = snap.resolve_link
+        rst = state if state is not None else self.resolve_bridge.get_state()
+
+        if link and link.project_name:
+            loc_parts = [p for p in (link.database_name, link.folder_path) if p]
+            loc_txt = f"  <span style='color:#9ca3af'>({' / '.join(loc_parts)})</span>" if loc_parts else ""
+            self.resolve_banner_title.setText(f"<b>Resolve Project:</b> {link.project_name}{loc_txt}")
+            if rst.connected and rst.project_name == link.project_name:
+                tl_txt = f" • Timeline: {rst.timeline_name}" if rst.timeline_name else ""
+                self.resolve_banner_sub.setText(f"Live in DaVinci Resolve{tl_txt}")
+                self.resolve_banner_status_pill.setText("Active in Resolve")
+                self.resolve_banner_status_pill.setObjectName("StatusPillOnline")
+                self.resolve_open_btn.setText("Open in Resolve")
+            elif rst.connected:
+                other = rst.project_name or "(Project Manager)"
+                self.resolve_banner_sub.setText(f"Currently open in Resolve: {other}")
+                self.resolve_banner_status_pill.setText("Other Project Open")
+                self.resolve_banner_status_pill.setObjectName("StatusPillLocal")
+                self.resolve_open_btn.setText("Switch in Resolve")
+            else:
+                self.resolve_banner_sub.setText("Resolve is offline — click Open in Resolve to launch & queue this project.")
+                self.resolve_banner_status_pill.setText("Resolve Offline")
+                self.resolve_banner_status_pill.setObjectName("StatusPillOffline")
+                self.resolve_open_btn.setText("Open in Resolve")
+        else:
+            self.resolve_banner_title.setText("<b>Resolve Project:</b> Not linked")
+            self.resolve_banner_sub.setText(
+                "Link an existing Resolve project or create a new one so Obol opens it consistently."
+            )
+            self.resolve_banner_status_pill.setText("Not Linked")
+            self.resolve_banner_status_pill.setObjectName("StatusPillLocal")
+            self.resolve_open_btn.setText("Link & Open…")
+
+        st_obj = self.resolve_banner_status_pill.style()
+        st_obj.unpolish(self.resolve_banner_status_pill)
+        st_obj.polish(self.resolve_banner_status_pill)
+
+    def _action_link_resolve_project(self) -> None:
+        if not self.active_project_root or not self.active_component_path:
+            return
+        dlg = ResolveProjectLinkDialog(
+            self,
+            self.hub,
+            self.workspace,
+            self.resolve_bridge,
+            self.active_project_root,
+            self.active_component_path,
+        )
+        if dlg.exec() == ResolveProjectLinkDialog.DialogCode.Accepted:
+            self._refresh_component_triad()
+            if dlg.unlinked:
+                self.show_status_message("Unlinked DaVinci Resolve project")
+            elif dlg.saved_link:
+                self.show_status_message(f"✓ Linked Resolve project '{dlg.saved_link.project_name}'")
+
+    def _action_open_resolve_project(self) -> None:
+        if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
+            return
+        link = self.active_snapshot.resolve_link
+        if link is None or not link.project_name:
+            self._action_link_resolve_project()
+            return
+
+        latest_drp: Optional[Path] = None
+        if self.active_snapshot.working_versions:
+            last_w = self.active_snapshot.working_versions[-1]
+            cand = (self.active_project_root / self.active_component_path / last_w.primary_file).resolve()
+            if cand.is_file() and cand.suffix.lower() == ".drp":
+                latest_drp = cand
+
+        if self.resolve_bridge.is_connected():
+            try:
+                res = self.resolve_bridge.open_project(
+                    link.project_name,
+                    database_name=link.database_name,
+                    database_type=link.database_type,
+                    folder_path=link.folder_path,
+                    create_if_missing=False,
+                )
+            except Exception as exc:
+                QMessageBox.warning(self, "Open in Resolve", str(exc))
+                return
+
+            if res.get("opened"):
+                self._refresh_resolve_project_banner()
+                msg = (
+                    f"✓ '{link.project_name}' is already open in DaVinci Resolve"
+                    if res.get("already_open")
+                    else f"✓ Opened '{link.project_name}' in DaVinci Resolve"
+                )
+                self.show_status_message(msg)
+                return
+
+            if res.get("missing"):
+                box = QMessageBox(self)
+                box.setWindowTitle("Resolve Project Not Found")
+                box.setIcon(QMessageBox.Icon.Question)
+                box.setText(
+                    f"DaVinci Resolve project '{link.project_name}' was not found in the Project Library on this machine."
+                )
+                btn_import = None
+                if latest_drp is not None:
+                    last_lbl = self.active_snapshot.working_versions[-1].version_label
+                    btn_import = box.addButton(
+                        f"Import Latest .drp ({last_lbl}) & Open",
+                        QMessageBox.ButtonRole.AcceptRole,
+                    )
+                btn_create = box.addButton("Create Empty Project & Open", QMessageBox.ButtonRole.ActionRole)
+                btn_relink = box.addButton("Link Different Project…", QMessageBox.ButtonRole.ActionRole)
+                box.addButton(QMessageBox.StandardButton.Cancel)
+                box.exec()
+                clicked = box.clickedButton()
+                try:
+                    if btn_import is not None and clicked == btn_import:
+                        self.resolve_bridge.import_project_drp(
+                            latest_drp,
+                            link.project_name,
+                            database_name=link.database_name,
+                            database_type=link.database_type,
+                            folder_path=link.folder_path,
+                            open_after=True,
+                        )
+                        self._refresh_resolve_project_banner()
+                        self.show_status_message(f"✓ Imported latest .drp and opened '{link.project_name}' in Resolve")
+                    elif clicked == btn_create:
+                        self.resolve_bridge.create_project(
+                            link.project_name,
+                            database_name=link.database_name,
+                            database_type=link.database_type,
+                            folder_path=link.folder_path,
+                        )
+                        self._refresh_resolve_project_banner()
+                        self.show_status_message(f"✓ Created & opened '{link.project_name}' in DaVinci Resolve")
+                    elif clicked == btn_relink:
+                        self._action_link_resolve_project()
+                except Exception as exc:
+                    QMessageBox.warning(self, "Open in Resolve Failed", str(exc))
+                return
+
+            # Connected but neither opened nor missing: don't launch a second Resolve instance.
+            err = str(res.get("error") or res.get("message") or "Resolve did not confirm the project switch")
+            self.show_status_message(f"⚠ Could not open '{link.project_name}' in Resolve: {err}", 8000)
+            return
+
+        # Resolve is currently offline -> stage pending_open.json and launch Resolve app
+        try:
+            self.resolve_bridge.open_or_stage_project(
+                link.project_name,
+                database_name=link.database_name,
+                database_type=link.database_type,
+                folder_path=link.folder_path,
+                create_if_missing=False,
+                latest_drp=latest_drp,
+                launch_if_offline=True,
+                wait_studio_s=0.0,
+            )
+            # Non-modal: the hint lives in the status bar (and its tooltip) instead of a blocking box.
+            self.status_feedback_label.setToolTip(
+                "Resolve Studio: once Resolve has loaded, click 'Open in Resolve' again.\n"
+                "Resolve Free: run Workspace → Scripts → Utility → 'Obol - Open Linked Project' "
+                "(or start 'Obol - Live Bridge') inside Resolve."
+            )
+            self.show_status_message(
+                f"Launched DaVinci Resolve • Queued '{link.project_name}' — click Open in Resolve again once it has loaded",
+                10000,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, "Launch DaVinci Resolve", str(exc))
+
+    def _action_resolve_snapshot_drp(self) -> None:
+        if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
+            return
+        rst = self.resolve_bridge.get_state()
+        if not rst.connected:
+            ans = QMessageBox.question(
+                self,
+                "Resolve Offline — Snapshot .drp",
+                "DaVinci Resolve is not currently connected.\n\n"
+                "To snapshot a live Resolve project into working/vNNN/, connect via Resolve Studio or run "
+                "'Obol - Snapshot Working .drp' inside Resolve.\n\n"
+                "Would you like to ingest an existing .drp file from disk instead?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            if ans == QMessageBox.StandardButton.Yes:
+                self._action_ingest_working_file()
+            return
+
+        link = self.active_snapshot.resolve_link
+        if link and link.project_name and rst.project_name and rst.project_name != link.project_name:
+            box = QMessageBox(self)
+            box.setWindowTitle("Different Resolve Project Open")
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setText(
+                f"This component is linked to '{link.project_name}', but Resolve currently has '{rst.project_name}' open."
+            )
+            btn_switch = box.addButton(f"Switch to '{link.project_name}' & Snapshot", QMessageBox.ButtonRole.AcceptRole)
+            btn_current = box.addButton(f"Snapshot '{rst.project_name}' Anyway", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() == btn_switch:
+                try:
+                    self.resolve_bridge.open_project(
+                        link.project_name,
+                        database_name=link.database_name,
+                        database_type=link.database_type,
+                        folder_path=link.folder_path,
+                    )
+                    rst = self.resolve_bridge.get_state()
+                except Exception as exc:
+                    QMessageBox.warning(self, "Switch Resolve Project Failed", str(exc))
+                    return
+            elif box.clickedButton() != btn_current:
+                return
+
+        proj_label = rst.project_name or (link.project_name if link else "Resolve")
+        tmp_drp = self.resolve_bridge.tmp_dir / f"{self.active_component_path.split('/')[-1]}_snapshot.drp"
+        try:
+            self.resolve_bridge.export_project_drp(tmp_drp, with_stills_and_luts=True, save_first=True)
+            if not tmp_drp.is_file():
+                raise RuntimeError("Resolve did not write the .drp snapshot file.")
+            custom_meta = {
+                "resolve_project": proj_label,
+                "resolve_database": rst.database_name,
+                "resolve_folder": rst.folder_path,
+                "resolve_timeline": rst.timeline_name,
+            }
+            custom_meta = {k: v for k, v in custom_meta.items() if v}
+            bundle = self.workspace.ingest_working_files(
+                project_root=self.active_project_root,
+                component_path=self.active_component_path,
+                source_paths=[tmp_drp],
+                comment=f"Resolve .drp snapshot ({proj_label})",
+                copy_mode="move",
+                custom=custom_meta,
+            )
+            if link is None and rst.project_name:
+                from obol.core.models import ResolveProjectLink
+
+                self.workspace.set_resolve_link(
+                    self.active_project_root,
+                    self.active_component_path,
+                    ResolveProjectLink(
+                        project_name=rst.project_name,
+                        database_name=rst.database_name,
+                        database_type=rst.database_type,
+                        folder_path=rst.folder_path,
+                    ),
+                )
+            self._refresh_component_triad()
+            self.show_status_message(f"✓ Saved Resolve .drp snapshot → working/{bundle.version_label}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Snapshot .drp Failed", str(exc))
+
+    def _action_restore_resolve_snapshot(self, version: int) -> None:
+        if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
+            return
+        bundle = next((v for v in self.active_snapshot.working_versions if v.version == version), None)
+        if bundle is None or not bundle.primary_file:
+            return
+        drp_path = (self.active_project_root / self.active_component_path / bundle.primary_file).resolve()
+        if not drp_path.is_file() or drp_path.suffix.lower() != ".drp":
+            QMessageBox.warning(self, "Restore Snapshot", f"No .drp file found in working/v{version:03d}/.")
+            return
+        dlg = ResolveRestoreSnapshotDialog(
+            self,
+            self.workspace,
+            self.resolve_bridge,
+            self.active_project_root,
+            self.active_component_path,
+            version,
+            drp_path,
+        )
+        if dlg.exec() == ResolveRestoreSnapshotDialog.DialogCode.Accepted:
+            self._refresh_component_triad()
+            self.show_status_message(f"✓ Imported v{version:03d} snapshot as '{dlg.restored_project_name}' in Resolve")
+
     def _action_export_from_resolve(self) -> None:
         if not self.active_project_root or not self.active_component_path:
             return
@@ -4048,8 +4693,17 @@ class ObolMainWindow(QMainWindow):
 
     def _on_working_item_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         raw = item.data(0, Qt.ItemDataRole.UserRole)
-        if raw is not None:
-            self._action_launch_working(int(raw))
+        if raw is None:
+            return
+        ver = int(raw)
+        if self.active_snapshot and self.active_snapshot.software == "resolve":
+            latest_v = max((w.version for w in self.active_snapshot.working_versions), default=0)
+            if ver < latest_v:
+                self._action_restore_resolve_snapshot(ver)
+            else:
+                self._action_open_resolve_project()
+            return
+        self._action_launch_working(ver)
 
     def _on_repo_version_double_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
@@ -4358,29 +5012,65 @@ class ObolMainWindow(QMainWindow):
         menu = QMenu(self)
         if item is None:
             act_add = menu.addAction("+ Add Component…")
-            if menu.exec(self.component_tree.viewport().mapToGlobal(pos)) == act_add:
+            act_reset_order = menu.addAction("Reset Component Order (A–Z)")
+            chosen = menu.exec(self.component_tree.viewport().mapToGlobal(pos))
+            if chosen == act_add:
                 self._prompt_add_component("")
+            elif chosen == act_reset_order:
+                self._reset_component_order()
             return
 
-        kind = item.data(0, Qt.ItemDataRole.UserRole + 1)
-        raw_path = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+        kind = item.data(0, KIND_ROLE)
+        raw_path = str(item.data(0, PATH_ROLE) or "")
         if kind == "group":
             act_add = menu.addAction(f"+ Add Component in '{raw_path}/'…")
+            act_custom = menu.addAction("Customize Icon && Colour…")
+            act_custom.setIcon(get_icon("palette", TEXT_SECONDARY, ICON_SM))
+            menu.addSeparator()
+            act_up = menu.addAction("Move Up\tAlt+Up")
+            act_up.setIcon(get_icon("arrow_up", TEXT_SECONDARY, ICON_SM))
+            act_up.setEnabled(self.component_tree.can_move_item(item, -1))
+            act_down = menu.addAction("Move Down\tAlt+Down")
+            act_down.setIcon(get_icon("arrow_down", TEXT_SECONDARY, ICON_SM))
+            act_down.setEnabled(self.component_tree.can_move_item(item, +1))
+            menu.addSeparator()
             act_open = menu.addAction("Open Group Folder in Explorer")
             chosen = menu.exec(self.component_tree.viewport().mapToGlobal(pos))
             if chosen == act_add:
                 self._prompt_add_component(raw_path)
+            elif chosen == act_custom:
+                self._customize_group_appearance(raw_path)
+            elif chosen == act_up:
+                self.component_tree.move_item_up(item)
+            elif chosen == act_down:
+                self.component_tree.move_item_down(item)
             elif chosen == act_open and self.active_project_root:
                 open_folder_in_os(self.active_project_root / raw_path)
             return
 
+        act_custom = menu.addAction("Customize Icon && Colour…")
+        act_custom.setIcon(get_icon("palette", TEXT_SECONDARY, ICON_SM))
+        menu.addSeparator()
+        act_up = menu.addAction("Move Up\tAlt+Up")
+        act_up.setIcon(get_icon("arrow_up", TEXT_SECONDARY, ICON_SM))
+        act_up.setEnabled(self.component_tree.can_move_item(item, -1))
+        act_down = menu.addAction("Move Down\tAlt+Down")
+        act_down.setIcon(get_icon("arrow_down", TEXT_SECONDARY, ICON_SM))
+        act_down.setEnabled(self.component_tree.can_move_item(item, +1))
+        menu.addSeparator()
         act_open = menu.addAction("Open Folder in Explorer")
         act_copy = menu.addAction("Copy Folder Path")
         act_cap = menu.addAction("Capture as Component Template…")
         menu.addSeparator()
         act_del = menu.addAction("Delete Component…")
         chosen = menu.exec(self.component_tree.viewport().mapToGlobal(pos))
-        if chosen == act_open and self.active_project_root:
+        if chosen == act_custom:
+            self._customize_component_appearance(raw_path)
+        elif chosen == act_up:
+            self.component_tree.move_item_up(item)
+        elif chosen == act_down:
+            self.component_tree.move_item_down(item)
+        elif chosen == act_open and self.active_project_root:
             open_folder_in_os(self.active_project_root / raw_path)
         elif chosen == act_copy and self.active_project_root:
             cb = QApplication.clipboard()
@@ -4397,8 +5087,15 @@ class ObolMainWindow(QMainWindow):
         if item is None:
             return
         ver = int(item.data(0, Qt.ItemDataRole.UserRole))
+        is_resolve = bool(self.active_snapshot and self.active_snapshot.software == "resolve")
         menu = QMenu(self)
-        act_open = menu.addAction(f"Open v{ver:03d}")
+        act_open = menu.addAction("Open Linked Project in Resolve" if is_resolve else f"Open v{ver:03d}")
+        act_resolve_restore = (
+            menu.addAction(f"Restore / Import v{ver:03d} Snapshot into Resolve…")
+            if is_resolve
+            else None
+        )
+        act_resolve_link = menu.addAction("Link / Create Resolve Project…") if is_resolve else None
         act_open_tab = (
             menu.addAction(f"Open v{ver:03d} in New REAPER Tab")
             if (self.active_snapshot and self.active_snapshot.software == "reaper")
@@ -4434,6 +5131,10 @@ class ObolMainWindow(QMainWindow):
         chosen = menu.exec(self.working_list.viewport().mapToGlobal(pos))
         if chosen == act_open:
             self._action_launch_working(ver)
+        elif act_resolve_restore is not None and chosen == act_resolve_restore:
+            self._action_restore_resolve_snapshot(ver)
+        elif act_resolve_link is not None and chosen == act_resolve_link:
+            self._action_link_resolve_project()
         elif act_open_tab is not None and chosen == act_open_tab:
             self._action_launch_working(ver, new_tab=True)
         elif act_fc_imp is not None and chosen == act_fc_imp:
@@ -4785,15 +5486,29 @@ class ObolMainWindow(QMainWindow):
         dlg.exec()
         self.refresh_all()
 
-    def open_projects_and_vault_dialog(self) -> None:
-        dlg = ProjectAndVaultManagerDialog(self, self.hub, self.sync)
+    def _unarchive_active_project(self) -> None:
+        if not self.active_project_name:
+            return
+        entry = self.hub.unarchive_project(self.active_project_name)
+        self.hub.set_last_active_project(entry.name)
+        self.refresh_all()
+        self.show_status_message(f"✓ Restored '{entry.name}' to Active projects")
+
+    def open_projects_and_vault_dialog(self, expand_storage: bool = False) -> None:
+        before = self.hub.get_project(self.active_project_name) if self.active_project_name else None
+        was_archived = bool(before is not None and before.archived)
+        dlg = ProjectAndVaultManagerDialog(self, self.hub, self.sync, expand_storage=expand_storage)
         dlg.exec()
         if dlg.selected_project_name:
             self.active_project_name = dlg.selected_project_name
             self.active_component_path = ""
-        elif self.active_project_name and self.hub.get_project(self.active_project_name) is None:
-            self.active_project_name = ""
-            self.active_component_path = ""
+        elif self.active_project_name:
+            cur = self.hub.get_project(self.active_project_name)
+            # Leave the project only if it was deleted, or archived during this dialog session.
+            # An archived project the user was already viewing stays open.
+            if cur is None or (cur.archived and not was_archived):
+                self.active_project_name = ""
+                self.active_component_path = ""
         self.refresh_all()
 
     def open_credits_dialog(self) -> None:

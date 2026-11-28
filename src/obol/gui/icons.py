@@ -6,12 +6,17 @@ import atexit
 import re
 import tempfile
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from PySide6.QtCore import QSize
 from PySide6.QtGui import QIcon
 
-from obol.gui.tokens import TEXT_DISABLED, TEXT_SECONDARY
+from obol.gui.tokens import TEXT_DISABLED, TEXT_MUTED, TEXT_SECONDARY
+
+if TYPE_CHECKING:
+    from obol.core.models import SoftwareProfile
+
+APP_ICON_SENTINEL = "@app"
 
 _ICON_CACHE_DIR: Optional[Path] = None
 _SVG_PATH_CACHE: dict[tuple[str, str, int], str] = {}
@@ -171,7 +176,173 @@ _SVG_SHAPES: dict[str, str] = {
         '<rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>'
     ),
     "x": '<line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line>',
+    "archive": (
+        '<polyline points="21 8 21 21 3 21 3 8"></polyline>'
+        '<rect x="1" y="3" width="22" height="5"></rect>'
+        '<line x1="10" y1="12" x2="14" y2="12"></line>'
+    ),
+    "archive_restore": (
+        '<polyline points="21 8 21 21 3 21 3 8"></polyline>'
+        '<rect x="1" y="3" width="22" height="5"></rect>'
+        '<polyline points="9 14 12 11 15 14"></polyline>'
+        '<line x1="12" y1="11" x2="12" y2="18"></line>'
+    ),
+    "arrow_up": (
+        '<line x1="12" y1="19" x2="12" y2="5"></line>'
+        '<polyline points="5 12 12 5 19 12"></polyline>'
+    ),
+    "arrow_down": (
+        '<line x1="12" y1="5" x2="12" y2="19"></line>'
+        '<polyline points="19 12 12 19 5 12"></polyline>'
+    ),
+    "color_dot": '<circle cx="12" cy="12" r="5.5" fill="{color}" stroke="none"></circle>',
+    # Media & Production Component Icons
+    "music": (
+        '<path d="M9 18V5l12-2v13"></path>'
+        '<circle cx="6" cy="18" r="3"></circle>'
+        '<circle cx="18" cy="16" r="3"></circle>'
+    ),
+    "audio_waveform": (
+        '<path d="M2 12h2"></path>'
+        '<path d="M6 8v8"></path>'
+        '<path d="M10 4v16"></path>'
+        '<path d="M14 7v10"></path>'
+        '<path d="M18 9v6"></path>'
+        '<path d="M22 12h-2"></path>'
+    ),
+    "mic": (
+        '<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>'
+        '<path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>'
+        '<line x1="12" y1="19" x2="12" y2="23"></line>'
+        '<line x1="8" y1="23" x2="16" y2="23"></line>'
+    ),
+    "headphones": (
+        '<path d="M3 18v-6a9 9 0 0 1 18 0v6"></path>'
+        '<path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"></path>'
+        '<path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"></path>'
+    ),
+    "volume": (
+        '<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>'
+        '<path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>'
+        '<path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>'
+    ),
+    "film": (
+        '<rect x="2" y="2" width="20" height="20" rx="2.18" ry="2.18"></rect>'
+        '<line x1="7" y1="2" x2="7" y2="22"></line>'
+        '<line x1="17" y1="2" x2="17" y2="22"></line>'
+        '<line x1="2" y1="12" x2="22" y2="12"></line>'
+        '<line x1="2" y1="7" x2="7" y2="7"></line>'
+        '<line x1="2" y1="17" x2="7" y2="17"></line>'
+        '<line x1="17" y1="17" x2="22" y2="17"></line>'
+        '<line x1="17" y1="7" x2="22" y2="7"></line>'
+    ),
+    "video": (
+        '<polygon points="23 7 16 12 23 17 23 7"></polygon>'
+        '<rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>'
+    ),
+    "clapperboard": (
+        '<path d="M4 11v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8H4z"></path>'
+        '<path d="M4 11V7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v4"></path>'
+        '<line x1="8" y1="5" x2="11" y2="11"></line>'
+        '<line x1="14" y1="5" x2="17" y2="11"></line>'
+    ),
+    "camera": (
+        '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>'
+        '<circle cx="12" cy="13" r="4"></circle>'
+    ),
+    "image": (
+        '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>'
+        '<circle cx="8.5" cy="8.5" r="1.5"></circle>'
+        '<polyline points="21 15 16 10 5 21"></polyline>'
+    ),
+    "palette": (
+        '<circle cx="13.5" cy="6.5" r="1"></circle>'
+        '<circle cx="17.5" cy="10.5" r="1"></circle>'
+        '<circle cx="8.5" cy="7.5" r="1"></circle>'
+        '<circle cx="6.5" cy="12.5" r="1"></circle>'
+        '<path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 '
+        '0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996'
+        'c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"></path>'
+    ),
+    "brush": (
+        '<path d="M18.37 2.63L14 7l-1.59-1.59a2 2 0 0 0-2.82 0L8 7l9 9 1.59-1.59a2 2 0 0 0 0-2.82L17 10l4.37-4.37a2.12 2.12 0 1 0-3-3z"></path>'
+        '<path d="M9 8c-2 3-4 3.5-7 4l8 10c2-1 6-5 6-7"></path>'
+    ),
+    "cube": (
+        '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>'
+        '<polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>'
+        '<line x1="12" y1="22.08" x2="12" y2="12"></line>'
+    ),
+    "sparkles": (
+        '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path>'
+        '<path d="M5 3v4"></path><path d="M3 5h4"></path>'
+        '<path d="M19 17v4"></path><path d="M17 19h4"></path>'
+    ),
+    "code": (
+        '<polyline points="16 18 22 12 16 6"></polyline>'
+        '<polyline points="8 6 2 12 8 18"></polyline>'
+    ),
+    "globe": (
+        '<circle cx="12" cy="12" r="10"></circle>'
+        '<line x1="2" y1="12" x2="22" y2="12"></line>'
+        '<path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>'
+    ),
+    "flag": (
+        '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"></path>'
+        '<line x1="4" y1="22" x2="4" y2="15"></line>'
+    ),
+    "bookmark": (
+        '<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path>'
+    ),
 }
+
+COMPONENT_ICON_CATALOG: list[tuple[str, str]] = [
+    ("music", "Music"),
+    ("audio_waveform", "Audio Waveform"),
+    ("mic", "Vocals / Mic"),
+    ("headphones", "Mix / Monitor"),
+    ("volume", "SFX / Sound"),
+    ("sliders", "Mixing / Controls"),
+    ("film", "Film / Edit"),
+    ("video", "Video"),
+    ("clapperboard", "Scene / Shot"),
+    ("camera", "Camera"),
+    ("image", "Image / Still"),
+    ("palette", "Colour / Art"),
+    ("brush", "Paint / 2D"),
+    ("cube", "3D / Model"),
+    ("sparkles", "VFX / FX"),
+    ("layers", "Comp / Layers"),
+    ("file_text", "Script / Notes"),
+    ("code", "Code / Tool"),
+    ("database", "Assets / Data"),
+    ("folder", "Folder"),
+    ("star", "Featured / Hero"),
+    ("flag", "Milestone"),
+    ("bolt", "FX / Action"),
+    ("globe", "World / Env"),
+    ("bookmark", "Reference"),
+    ("archive", "Archive"),
+]
+
+COMPONENT_COLOR_PALETTE: list[tuple[str, str]] = [
+    ("#ef4444", "Red"),
+    ("#f97316", "Orange"),
+    ("#f59e0b", "Amber"),
+    ("#eab308", "Yellow"),
+    ("#84cc16", "Lime"),
+    ("#22c55e", "Green"),
+    ("#10b981", "Emerald"),
+    ("#14b8a6", "Teal"),
+    ("#06b6d4", "Cyan"),
+    ("#0ea5e9", "Sky"),
+    ("#3b82f6", "Blue"),
+    ("#6366f1", "Indigo"),
+    ("#8b5cf6", "Violet"),
+    ("#a855f7", "Purple"),
+    ("#d946ef", "Fuchsia"),
+    ("#ec4899", "Pink"),
+]
 
 
 def _ensure_icon_dir() -> Path:
@@ -236,3 +407,48 @@ def get_icon(
         )
     _QICON_CACHE[key] = icon
     return icon
+
+
+def resolve_component_icon(
+    icon_spec: str,
+    color: str = "",
+    *,
+    is_group: bool = False,
+    software_profile: Optional["SoftwareProfile"] = None,
+    sample_file: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+    size: int = 16,
+) -> QIcon:
+    """Resolves a QIcon for a component or group from a built-in key, '@app', custom file path, or colour."""
+    spec = (icon_spec or "").strip()
+    tint = (color or "").strip()
+
+    if spec == APP_ICON_SENTINEL:
+        from obol.gui.software_icons import resolve_software_icon
+
+        app_icon = resolve_software_icon(software_profile, sample_file)
+        if app_icon is not None:
+            return app_icon
+        return get_icon("layers", color=tint or TEXT_MUTED, size=size)
+
+    if spec in _SVG_SHAPES:
+        return get_icon(spec, color=tint or (TEXT_MUTED if is_group else TEXT_SECONDARY), size=size)
+
+    if spec:
+        from obol.gui.software_icons import icon_for_path
+
+        cand = Path(spec).expanduser()
+        if not cand.is_absolute() and project_root is not None:
+            rel_cand = project_root / spec
+            if rel_cand.exists():
+                cand = rel_cand
+        custom_icon = icon_for_path(cand)
+        if custom_icon is not None:
+            return custom_icon
+
+    if tint:
+        return get_icon("folder" if is_group else "color_dot", color=tint, size=size)
+
+    if is_group:
+        return get_icon("folder", color=TEXT_MUTED, size=size)
+    return QIcon()

@@ -268,6 +268,8 @@ class ProjectRegistryEntry:
     created_at: str = field(default_factory=utc_now_iso)
     status: str = "active"
     template_used: str = "simple_media"
+    archived: bool = False
+    archived_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return clean_for_toml({
@@ -277,17 +279,23 @@ class ProjectRegistryEntry:
             "created_at": self.created_at,
             "status": self.status,
             "template_used": self.template_used,
+            "archived": self.archived,
+            "archived_at": self.archived_at,
         })
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProjectRegistryEntry:
+        raw_status = str(data.get("status", "active"))
+        archived = bool(data.get("archived", raw_status == "archived"))
         return cls(
             name=str(data["name"]),
             code=str(data.get("code", data["name"][:3].lower())),
             local_path=str(data.get("local_path", "")),
             created_at=str(data.get("created_at", utc_now_iso())),
-            status=str(data.get("status", "active")),
+            status=raw_status,
             template_used=str(data.get("template_used", "simple_media")),
+            archived=archived,
+            archived_at=str(data.get("archived_at", "")),
         )
 
 
@@ -472,6 +480,39 @@ class PublishedDeliverable:
 
 
 @dataclass
+class ResolveProjectLink:
+    """Links an Obol component to a live DaVinci Resolve Project Library entry."""
+
+    project_name: str
+    database_name: str = ""
+    database_type: str = ""  # "Disk" | "PostgreSQL" | ""
+    folder_path: str = ""    # Optional Resolve Project Manager folder path (e.g. "Obol/MyFilm")
+    linked_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return clean_for_toml({
+            "project_name": self.project_name.strip(),
+            "database_name": self.database_name.strip(),
+            "database_type": self.database_type.strip(),
+            "folder_path": self.folder_path.replace("\\", "/").strip("/"),
+            "linked_at": self.linked_at,
+        })
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Optional[ResolveProjectLink]:
+        pname = str(data.get("project_name", "")).strip()
+        if not pname:
+            return None
+        return cls(
+            project_name=pname,
+            database_name=str(data.get("database_name", "")).strip(),
+            database_type=str(data.get("database_type", "")).strip(),
+            folder_path=str(data.get("folder_path", "")).replace("\\", "/").strip("/"),
+            linked_at=str(data.get("linked_at", "") or utc_now_iso()),
+        )
+
+
+@dataclass
 class ComponentSnapshot:
     """In-memory representation of .obol/tasks/<component_slug>/snapshot.toml."""
 
@@ -489,20 +530,28 @@ class ComponentSnapshot:
         "references": [".mp4", ".mov", ".pdf", ".txt", ".png", ".jpg"],
     })
     last_event_id: str = ""
+    icon: str = ""
+    color: str = ""
+    resolve_link: Optional[ResolveProjectLink] = None
 
     def to_dict(self) -> dict[str, Any]:
-        return clean_for_toml({
+        payload: dict[str, Any] = {
             "component_path": self.component_path,
             "task_template": self.task_template,
             "software": self.software,
             "created_at": self.created_at,
             "last_event_id": self.last_event_id,
+            "icon": self.icon,
+            "color": self.color,
             "repo_routes": self.repo_routes,
             "working_versions": [v.to_dict() for v in sorted(self.working_versions, key=lambda x: x.version)],
             "published_versions": [v.to_dict() for v in sorted(self.published_versions, key=lambda x: x.version)],
             "published_deliverables": {k: v.to_dict() for k, v in sorted(self.published_deliverables.items())},
             "repo_assets": {k: v.to_dict() for k, v in sorted(self.repo_assets.items())},
-        })
+        }
+        if self.resolve_link is not None and self.resolve_link.project_name.strip():
+            payload["resolve_link"] = self.resolve_link.to_dict()
+        return clean_for_toml(payload)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ComponentSnapshot:
@@ -525,6 +574,8 @@ class ComponentSnapshot:
             "midi": [".mid", ".midi"],
             "references": [".mp4", ".mov", ".pdf", ".txt", ".png", ".jpg"],
         }
+        raw_rlink = data.get("resolve_link")
+        resolve_link = ResolveProjectLink.from_dict(raw_rlink) if isinstance(raw_rlink, dict) else None
         return cls(
             component_path=str(data.get("component_path", "")),
             task_template=str(data.get("task_template", "reaper_daw")),
@@ -536,6 +587,9 @@ class ComponentSnapshot:
             repo_assets=r_assets,
             repo_routes=dict(data.get("repo_routes", default_routes)),
             last_event_id=str(data.get("last_event_id", "")),
+            icon=str(data.get("icon", "") or ""),
+            color=str(data.get("color", "") or ""),
+            resolve_link=resolve_link,
         )
 
 
@@ -549,25 +603,59 @@ class ProjectConfig:
     shared_folders: list[str] = field(default_factory=lambda: ["_repo"])
     version_padding: int = 3
     lock_previous_versions: bool = True
+    archived: bool = False
+    archived_at: str = ""
+    component_order: list[str] = field(default_factory=list)
+    group_styles: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return clean_for_toml({
-            "project": {
-                "name": self.name,
-                "code": self.code,
-                "schema_version": self.schema_version,
-                "created_at": self.created_at,
-                "template_used": self.template_used,
-                "shared_folders": self.shared_folders,
-                "version_padding": self.version_padding,
-                "lock_previous_versions": self.lock_previous_versions,
+        proj_dict: dict[str, Any] = {
+            "name": self.name,
+            "code": self.code,
+            "schema_version": self.schema_version,
+            "created_at": self.created_at,
+            "template_used": self.template_used,
+            "shared_folders": self.shared_folders,
+            "version_padding": self.version_padding,
+            "lock_previous_versions": self.lock_previous_versions,
+            "archived": self.archived,
+            "archived_at": self.archived_at,
+        }
+        if self.component_order:
+            proj_dict["component_order"] = list(self.component_order)
+        cleaned_styles = {
+            str(k): {
+                sk: str(sv)
+                for sk, sv in v.items()
+                if sk in ("icon", "color") and str(sv).strip()
             }
-        })
+            for k, v in self.group_styles.items()
+            if isinstance(v, dict)
+        }
+        cleaned_styles = {k: v for k, v in cleaned_styles.items() if v}
+        if cleaned_styles:
+            proj_dict["group_styles"] = cleaned_styles
+        return clean_for_toml({"project": proj_dict})
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProjectConfig:
         p = data.get("project", data)
         name = str(p.get("name", "Untitled"))
+        raw_order = p.get("component_order", [])
+        comp_order = [str(x).replace("\\", "/").strip("/") for x in raw_order if str(x).strip()] if isinstance(raw_order, list) else []
+        raw_styles = p.get("group_styles", {})
+        group_styles: dict[str, dict[str, str]] = {}
+        if isinstance(raw_styles, dict):
+            for gk, gv in raw_styles.items():
+                norm_gk = str(gk).replace("\\", "/").strip("/")
+                if norm_gk and isinstance(gv, dict):
+                    entry: dict[str, str] = {}
+                    if gv.get("icon"):
+                        entry["icon"] = str(gv["icon"]).strip()
+                    if gv.get("color"):
+                        entry["color"] = str(gv["color"]).strip()
+                    if entry:
+                        group_styles[norm_gk] = entry
         return cls(
             name=name,
             code=str(p.get("code", name[:3].lower())),
@@ -577,6 +665,10 @@ class ProjectConfig:
             shared_folders=list(p.get("shared_folders", ["_repo"])),
             version_padding=int(p.get("version_padding", 3)),
             lock_previous_versions=bool(p.get("lock_previous_versions", True)),
+            archived=bool(p.get("archived", False)),
+            archived_at=str(p.get("archived_at", "")),
+            component_order=comp_order,
+            group_styles=group_styles,
         )
 
 

@@ -339,7 +339,9 @@ class ShortcutsDialog(QDialog):
 
     SHORTCUTS: list[tuple[str, str]] = [
         ("Ctrl+N", "New Project…"),
+        ("Ctrl+Shift+P", "Open Project Manager…"),
         ("Ctrl+Shift+N", "Add Component…"),
+        ("Alt+Up / Alt+Down", "Reorder Selected Component / Group"),
         ("Ctrl+U", "Version Up Working"),
         ("Ctrl+Shift+S", "REAPER Increment Save"),
         ("Ctrl+I", "Ingest File… (Working / Repo)"),

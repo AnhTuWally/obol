@@ -48,6 +48,7 @@ from obol.core.models import (
     VersionUpStrategy,
 )
 from obol.core.seed_templates import normalize_software_key, normalize_template_name
+from obol.core.storage import discover_project_components
 from obol.core.sync import SyncEngine
 from obol.core.workspace import ObolWorkspace
 from obol.gui.components import (
@@ -848,11 +849,22 @@ class AddComponentDialog(QDialog):
         self.seed_chk = QCheckBox("Create initial working/v001 from template seed file")
         self.seed_chk.setChecked(True)
 
+        self._chosen_icon: str = ""
+        self._chosen_color: str = ""
+        app_row = QHBoxLayout()
+        app_row.setContentsMargins(0, 0, 0, 0)
+        app_row.setSpacing(6)
+        self.appearance_summary_btn = QPushButton("Default (No Icon / Colour)")
+        self.appearance_summary_btn.setObjectName("SubtleToolButton")
+        self.appearance_summary_btn.clicked.connect(self._pick_appearance)
+        app_row.addWidget(self.appearance_summary_btn, 1)
+
         form.addRow("Component Path:", self.path_edit)
         form.addRow("Component Template:", self.task_tpl_combo)
         form.addRow("", self.tpl_summary_label)
         form.addRow("Bound Software:", self.software_combo)
         form.addRow("Initial Seed Template:", self.seed_combo)
+        form.addRow("Appearance:", app_row)
         form.addRow("", self.seed_chk)
         layout.addLayout(form)
 
@@ -938,6 +950,40 @@ class AddComponentDialog(QDialog):
                 self.seed_combo.setCurrentIndex(idx)
         self.seed_combo.blockSignals(False)
 
+    def _pick_appearance(self) -> None:
+        from obol.gui.component_tree import ComponentAppearanceDialog
+        from obol.gui.icons import resolve_component_icon
+
+        sw_key = str(self.software_combo.currentData() or "generic")
+        prof = self.hub.get_software_profile(sw_key)
+        leaf = self.path_edit.text().strip().strip("/").split("/")[-1] or "component"
+        dlg = ComponentAppearanceDialog(
+            self,
+            display_name=leaf,
+            initial_icon=self._chosen_icon,
+            initial_color=self._chosen_color,
+            is_group=False,
+            software_label=sw_key,
+            software_profile=prof,
+            project_root=self.project_root,
+        )
+        if dlg.exec() == ComponentAppearanceDialog.DialogCode.Accepted:
+            self._chosen_icon, self._chosen_color = dlg.get_values()
+            ic = resolve_component_icon(
+                self._chosen_icon,
+                self._chosen_color,
+                software_profile=prof,
+                project_root=self.project_root,
+                size=16,
+            )
+            self.appearance_summary_btn.setIcon(ic)
+            parts = []
+            if self._chosen_icon:
+                parts.append("App Icon" if self._chosen_icon == "@app" else self._chosen_icon)
+            if self._chosen_color:
+                parts.append(self._chosen_color)
+            self.appearance_summary_btn.setText(" • ".join(parts) if parts else "Default (No Icon / Colour)")
+
     def _validate_and_accept(self) -> None:
         cleaned = self.path_edit.text().strip().strip("/")
         if not cleaned:
@@ -954,6 +1000,8 @@ class AddComponentDialog(QDialog):
             "software_override": str(self.software_combo.currentData() or "generic"),
             "seed_initial_working": self.seed_chk.isChecked(),
             "seed_override": seed_override,
+            "icon": self._chosen_icon,
+            "color": self._chosen_color,
         }
 
 
@@ -1208,17 +1256,146 @@ class SoftwareSettingsDialog(QDialog):
 
 
 class ProjectAndVaultManagerDialog(QDialog):
-    """Top-bar modal for setting the remembered Client Workspace Root, switching projects, and connecting an optional SMB Server Vault."""
+    """Project Manager modal for creating, switching, archiving/un-archiving, deleting projects, and managing Workspace Root / Server Vault."""
 
-    def __init__(self, parent: Optional[QWidget], hub: ObolHub, sync: SyncEngine) -> None:
+    def __init__(
+        self,
+        parent: Optional[QWidget],
+        hub: ObolHub,
+        sync: SyncEngine,
+        *,
+        expand_storage: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.hub = hub
         self.sync = sync
         self.selected_project_name: Optional[str] = None
-        self.setWindowTitle("Client Workspace Root, Projects & Server Vault Manager")
-        self.resize(720, 440)
+        self._filter_mode: str = "active"  # "active" | "archived" | "all"
+        self.setWindowTitle("Project Manager")
+        self.resize(860, 560)
 
         layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        # Filter Tabs + Search Row
+        top_controls = QHBoxLayout()
+        top_controls.setSpacing(6)
+
+        self.filter_active_btn = QPushButton("Active (0)")
+        self.filter_active_btn.setObjectName("FilterTabButton")
+        self.filter_active_btn.setCheckable(True)
+        self.filter_active_btn.setChecked(True)
+        self.filter_active_btn.clicked.connect(lambda: self.set_filter_mode("active"))
+
+        self.filter_archived_btn = QPushButton("Archived (0)")
+        self.filter_archived_btn.setObjectName("FilterTabButton")
+        self.filter_archived_btn.setCheckable(True)
+        self.filter_archived_btn.clicked.connect(lambda: self.set_filter_mode("archived"))
+
+        self.filter_all_btn = QPushButton("All (0)")
+        self.filter_all_btn.setObjectName("FilterTabButton")
+        self.filter_all_btn.setCheckable(True)
+        self.filter_all_btn.clicked.connect(lambda: self.set_filter_mode("all"))
+
+        top_controls.addWidget(self.filter_active_btn)
+        top_controls.addWidget(self.filter_archived_btn)
+        top_controls.addWidget(self.filter_all_btn)
+        top_controls.addSpacing(8)
+
+        self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("FilterInput")
+        self.search_edit.setPlaceholderText("Filter projects by name, code, template, or path…")
+        self.search_edit.setClearButtonEnabled(True)
+        attach_search_icon(self.search_edit)
+        self.search_edit.textChanged.connect(lambda _txt: self._refresh_view())
+        top_controls.addWidget(self.search_edit, 1)
+        layout.addLayout(top_controls)
+
+        self.feedback_banner = InlineStatusBanner(self)
+        layout.addWidget(self.feedback_banner)
+
+        # Projects Table
+        self.table = QTableWidget(0, 4)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setHorizontalHeaderLabels(["Project", "Status", "Details", "Local Path"])
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._ctx_project_table)
+        self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
+        self.table.itemSelectionChanged.connect(self._update_selection_actions)
+        layout.addWidget(self.table, 1)
+
+        # Contextual Action Bar for Selected Project
+        action_bar = QHBoxLayout()
+        action_bar.setSpacing(6)
+
+        self.open_proj_btn = QPushButton("Open Project")
+        self.open_proj_btn.setObjectName("PrimaryButton")
+        self.open_proj_btn.setIcon(get_icon("external_link", "#ffffff", ICON_SM))
+        self.open_proj_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.open_proj_btn.clicked.connect(self._open_selected_project)
+        action_bar.addWidget(self.open_proj_btn)
+
+        self.archive_toggle_btn = QPushButton("Archive")
+        self.archive_toggle_btn.setObjectName("SubtleToolButton")
+        self.archive_toggle_btn.setIcon(get_icon("archive", TEXT_SECONDARY, ICON_SM))
+        self.archive_toggle_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.archive_toggle_btn.clicked.connect(self._toggle_archive_selected)
+        action_bar.addWidget(self.archive_toggle_btn)
+
+        self.open_folder_btn = QPushButton("Open Folder")
+        self.open_folder_btn.setObjectName("SubtleToolButton")
+        self.open_folder_btn.setIcon(get_icon("folder", TEXT_SECONDARY, ICON_SM))
+        self.open_folder_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.open_folder_btn.clicked.connect(self._open_selected_folder)
+        action_bar.addWidget(self.open_folder_btn)
+
+        self.vault_menu_btn = QPushButton("Vault")
+        self.vault_menu_btn.setObjectName("SubtleToolButton")
+        self.vault_menu_btn.setIcon(get_icon("database", TEXT_SECONDARY, ICON_SM))
+        self.vault_menu_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self._vault_action_menu = QMenu(self.vault_menu_btn)
+        self._act_vault_backup = self._vault_action_menu.addAction("Backup to Vault")
+        self._act_vault_backup.triggered.connect(lambda: self._vault_action_for_selected("backup"))
+        self._act_vault_offload = self._vault_action_menu.addAction("Archive && Offload Media (Free Space)")
+        self._act_vault_offload.triggered.connect(lambda: self._vault_action_for_selected("offload"))
+        self._act_vault_checkout = self._vault_action_menu.addAction("Check Out from Vault")
+        self._act_vault_checkout.triggered.connect(lambda: self._vault_action_for_selected("checkout"))
+        self.vault_menu_btn.setMenu(self._vault_action_menu)
+        action_bar.addWidget(self.vault_menu_btn)
+
+        action_bar.addStretch(1)
+
+        self.delete_proj_btn = QPushButton("Delete…")
+        self.delete_proj_btn.setObjectName("DangerButton")
+        self.delete_proj_btn.setIcon(get_icon("trash", "#fecaca", ICON_SM))
+        self.delete_proj_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.delete_proj_btn.clicked.connect(self._delete_selected_project)
+        action_bar.addWidget(self.delete_proj_btn)
+
+        layout.addLayout(action_bar)
+
+        # Collapsible Workspace Root & Server Vault Settings
+        self.storage_toggle_btn = QPushButton("Storage && Server Vault Settings ▸")
+        self.storage_toggle_btn.setObjectName("GhostButton")
+        self.storage_toggle_btn.setCheckable(True)
+        self.storage_toggle_btn.toggled.connect(self._toggle_storage_panel)
+        toggle_row = QHBoxLayout()
+        toggle_row.addWidget(self.storage_toggle_btn)
+        toggle_row.addStretch(1)
+        layout.addLayout(toggle_row)
+
+        self.storage_panel = QFrame()
+        self.storage_panel.setObjectName("PanelCard")
+        storage_layout = QVBoxLayout(self.storage_panel)
+        storage_layout.setContentsMargins(10, 10, 10, 10)
+        storage_layout.setSpacing(8)
 
         # Client Workspace Root Row (Always Remembered)
         client_row = QHBoxLayout()
@@ -1238,7 +1415,7 @@ class ProjectAndVaultManagerDialog(QDialog):
         client_row.addWidget(browse_client_btn)
         client_row.addWidget(save_client_btn)
         client_row.addWidget(root_tpls_btn)
-        layout.addLayout(client_row)
+        storage_layout.addLayout(client_row)
 
         # Optional Vault Header Box
         vault_row = QHBoxLayout()
@@ -1252,25 +1429,20 @@ class ProjectAndVaultManagerDialog(QDialog):
         vault_row.addWidget(self.vault_path_edit, 1)
         vault_row.addWidget(browse_btn)
         vault_row.addWidget(self.connect_btn)
-        layout.addLayout(vault_row)
+        storage_layout.addLayout(vault_row)
 
-        self.feedback_banner = InlineStatusBanner(self)
-        layout.addWidget(self.feedback_banner)
+        layout.addWidget(self.storage_panel)
+        should_expand = expand_storage or (self.hub.get_vault_status() == VaultStatus.OFFLINE)
+        self.storage_toggle_btn.setChecked(should_expand)
+        self.storage_panel.setVisible(should_expand)
 
-        # Projects Table
-        self.table = QTableWidget(0, 4)
-        self.table.setAlternatingRowColors(True)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self.table.setHorizontalHeaderLabels(["Project", "Presence", "Local Path", "Actions"])
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        self.table.cellDoubleClicked.connect(self._on_row_double_clicked)
-        layout.addWidget(self.table)
-
-        new_proj_btn = QPushButton("+ New Project…")
+        # Footer
+        new_proj_btn = QPushButton("New Project…")
         new_proj_btn.setObjectName("PrimaryButton")
+        new_proj_btn.setIcon(get_icon("plus", "#ffffff", ICON_SM))
+        new_proj_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         new_proj_btn.clicked.connect(self._create_new_project_from_manager)
-        reg_proj_btn = QPushButton("Register Existing Project Folder…")
+        reg_proj_btn = QPushButton("Register Existing Folder…")
         reg_proj_btn.clicked.connect(self._register_existing_project_folder)
         close_btn = QPushButton("Done")
         close_btn.clicked.connect(self.accept)
@@ -1283,6 +1455,62 @@ class ProjectAndVaultManagerDialog(QDialog):
         )
 
         self._refresh_view()
+
+    def _toggle_storage_panel(self, expanded: bool) -> None:
+        self.storage_panel.setVisible(expanded)
+        self.storage_toggle_btn.setText(
+            "Storage && Server Vault Settings ▾" if expanded else "Storage && Server Vault Settings ▸"
+        )
+
+    def set_filter_mode(self, mode: str) -> None:
+        self._filter_mode = mode if mode in ("active", "archived", "all") else "active"
+        for btn, key in (
+            (self.filter_active_btn, "active"),
+            (self.filter_archived_btn, "archived"),
+            (self.filter_all_btn, "all"),
+        ):
+            btn.blockSignals(True)
+            btn.setChecked(self._filter_mode == key)
+            btn.blockSignals(False)
+        self._refresh_view()
+
+    def _selected_project_name_in_table(self) -> str:
+        row = self.table.currentRow()
+        if row < 0:
+            return ""
+        item = self.table.item(row, 0)
+        if item is None:
+            return ""
+        return str(item.data(Qt.ItemDataRole.UserRole) or "")
+
+    def _update_selection_actions(self) -> None:
+        pname = self._selected_project_name_in_table()
+        entry = self.hub.get_project(pname) if pname else None
+        has_sel = entry is not None
+        vault_online = self.hub.get_vault_status() == VaultStatus.ONLINE
+
+        self.open_proj_btn.setEnabled(has_sel)
+        self.archive_toggle_btn.setEnabled(has_sel)
+        self.open_folder_btn.setEnabled(bool(entry and entry.local_path and Path(entry.local_path).is_dir()))
+        self.delete_proj_btn.setEnabled(has_sel)
+        self.vault_menu_btn.setVisible(vault_online)
+        self.vault_menu_btn.setEnabled(has_sel and vault_online)
+
+        if entry is not None:
+            is_active_open = entry.name == self.hub.config.last_active_project and not entry.archived
+            self.open_proj_btn.setText("Active Project" if is_active_open else "Open Project")
+            if entry.archived:
+                self.archive_toggle_btn.setText("Un-archive")
+                self.archive_toggle_btn.setIcon(get_icon("archive_restore", TEXT_SECONDARY, ICON_SM))
+                self.archive_toggle_btn.setToolTip("Restore project to active projects list")
+            else:
+                self.archive_toggle_btn.setText("Archive")
+                self.archive_toggle_btn.setIcon(get_icon("archive", TEXT_SECONDARY, ICON_SM))
+                self.archive_toggle_btn.setToolTip("Archive project (hides from active switcher, keeps files intact)")
+        else:
+            self.open_proj_btn.setText("Open Project")
+            self.archive_toggle_btn.setText("Archive")
+            self.archive_toggle_btn.setIcon(get_icon("archive", TEXT_SECONDARY, ICON_SM))
 
     def _create_new_project_from_manager(self) -> None:
         ws = ObolWorkspace(self.hub)
@@ -1300,9 +1528,11 @@ class ProjectAndVaultManagerDialog(QDialog):
         )
         if folder:
             entry = self.hub.register_project(Path(folder))
-            self.hub.set_last_active_project(entry.name)
+            if not entry.archived:
+                self.hub.set_last_active_project(entry.name)
             self.selected_project_name = entry.name
             self._refresh_view()
+            self.feedback_banner.set_feedback(f"✓ Registered project '{entry.name}'", "ok")
 
     def _browse_client_root(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select Client Workspace Root Folder", self.client_root_edit.text())
@@ -1344,83 +1574,214 @@ class ProjectAndVaultManagerDialog(QDialog):
             self.feedback_banner.set_feedback(f"✓ Connected Server Vault: {p}", "ok")
         self._refresh_view()
 
-    def _refresh_view(self) -> None:
+    def _refresh_view(self, select_project_name: str = "") -> None:
         st = self.hub.get_vault_status()
-        self.connect_btn.setText("Disconnect Vault" if st == VaultStatus.ONLINE else "Connect Vault")
-        projects = self.hub.list_projects()
+        vault_online = st == VaultStatus.ONLINE
+        self.connect_btn.setText("Disconnect Vault" if vault_online else "Connect Vault")
+
+        prev_sel = select_project_name or self._selected_project_name_in_table()
+        all_projects = self.hub.list_projects(include_archived=True)
+        active_cnt = sum(1 for p in all_projects if not p.archived)
+        archived_cnt = sum(1 for p in all_projects if p.archived)
+
+        self.filter_active_btn.setText(f"Active ({active_cnt})")
+        self.filter_archived_btn.setText(f"Archived ({archived_cnt})")
+        self.filter_all_btn.setText(f"All ({len(all_projects)})")
+
+        if self._filter_mode == "active":
+            filtered = [p for p in all_projects if not p.archived]
+        elif self._filter_mode == "archived":
+            filtered = [p for p in all_projects if p.archived]
+        else:
+            filtered = list(all_projects)
+
+        query = self.search_edit.text().strip().lower()
+        if query:
+            filtered = [
+                p
+                for p in filtered
+                if query in p.name.lower()
+                or query in p.code.lower()
+                or query in p.template_used.lower()
+                or query in p.local_path.lower()
+            ]
+
         active_name = self.hub.config.last_active_project
-        self.table.setRowCount(len(projects))
+        self.table.setRowCount(len(filtered))
 
         presence_labels = {
             FilePresence.LOCAL_ONLY: "Local Only",
             FilePresence.SYNCED: "Synced",
-            FilePresence.MODIFIED_LOCAL: "Modified Locally",
+            FilePresence.MODIFIED_LOCAL: "Modified",
             FilePresence.REMOTE_ONLY: "Vault Only",
-            FilePresence.SPARSE: "Partial (Sparse)",
+            FilePresence.SPARSE: "Partial",
         }
 
-        for row_idx, entry in enumerate(projects):
-            pres = self.sync.compute_project_presence(entry.name)
-            display_name = f"★ {entry.name}" if entry.name == active_name else entry.name
+        restore_row = -1
+        for row_idx, entry in enumerate(filtered):
+            if entry.name == prev_sel:
+                restore_row = row_idx
+
+            prefix = "★ " if entry.name == active_name and not entry.archived else ""
+            display_name = f"{prefix}{entry.name}  [{entry.code}]"
             name_item = QTableWidgetItem(display_name)
             name_item.setData(Qt.ItemDataRole.UserRole, entry.name)
             name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            if entry.name == active_name:
+            if entry.name == active_name and not entry.archived:
                 font = name_item.font()
                 font.setBold(True)
                 name_item.setFont(font)
+            elif entry.archived:
+                name_item.setForeground(QBrush(QColor(TEXT_MUTED)))
 
-            pres_label = presence_labels.get(pres, pres.value)
-            pres_item = QTableWidgetItem(pres_label)
-            pres_item.setToolTip(pres.value)
-            pres_item.setFlags(pres_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            state_text = "Archived" if entry.archived else "Active"
+            if vault_online:
+                pres = self.sync.compute_project_presence(entry.name)
+                pres_txt = presence_labels.get(pres, pres.value)
+                status_text = f"{state_text} · {pres_txt}"
+            else:
+                status_text = state_text
+            status_item = QTableWidgetItem(status_text)
+            status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            if entry.archived:
+                status_item.setForeground(QBrush(QColor(WARNING_TEXT)))
+                if entry.archived_at:
+                    status_item.setToolTip(f"Archived on {entry.archived_at}")
+
+            local_dir = Path(entry.local_path) if entry.local_path else None
+            if local_dir and local_dir.is_dir():
+                comp_count = len(discover_project_components(local_dir))
+                comp_lbl = "1 component" if comp_count == 1 else f"{comp_count} components"
+                details_text = f"{comp_lbl} · {entry.template_used}"
+            else:
+                details_text = f"{entry.template_used} (not local)"
+            details_item = QTableWidgetItem(details_text)
+            details_item.setFlags(details_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            details_item.setForeground(QBrush(QColor(TEXT_MUTED)))
+
             path_item = QTableWidgetItem(entry.local_path)
             path_item.setFlags(path_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            path_item.setToolTip(entry.local_path)
+            if entry.archived:
+                path_item.setForeground(QBrush(QColor(TEXT_MUTED)))
 
             self.table.setItem(row_idx, 0, name_item)
-            self.table.setItem(row_idx, 1, pres_item)
-            self.table.setItem(row_idx, 2, path_item)
+            self.table.setItem(row_idx, 1, status_item)
+            self.table.setItem(row_idx, 2, details_item)
+            self.table.setItem(row_idx, 3, path_item)
+            self.table.setRowHeight(row_idx, 34)
 
-            act_widget = QWidget()
-            act_layout = QHBoxLayout(act_widget)
-            act_layout.setContentsMargins(4, 2, 4, 2)
-            act_layout.setSpacing(4)
-            open_btn = QPushButton("Open" if entry.name != active_name else "Active")
-            open_btn.setObjectName("SubtleToolButton")
-            if entry.name == active_name:
-                open_btn.setEnabled(False)
-            open_btn.clicked.connect(lambda _=False, n=entry.name: self._select_proj(n))
-            act_layout.addWidget(open_btn)
+        if restore_row >= 0:
+            self.table.selectRow(restore_row)
+        elif filtered:
+            self.table.selectRow(0)
+        self._update_selection_actions()
 
-            more_btn = QPushButton()
-            more_btn.setObjectName("SubtleToolButton")
-            more_btn.setIcon(get_icon("more_horiz", TEXT_MUTED, ICON_SM))
-            more_btn.setIconSize(QSize(ICON_SM, ICON_SM))
-            more_btn.setFixedSize(ICON_BTN_SIZE, ICON_BTN_SIZE)
-            more_btn.setToolTip("Vault & project actions")
-            row_menu = QMenu(more_btn)
-            if st == VaultStatus.ONLINE:
-                act_push = row_menu.addAction("Backup to Vault")
-                act_push.triggered.connect(lambda _=False, n=entry.name: self._push_proj(n, False))
-                act_arch = row_menu.addAction("Archive (Free Space)")
-                act_arch.triggered.connect(lambda _=False, n=entry.name: self._push_proj(n, True))
-                act_co = row_menu.addAction("Check Out from Vault")
-                act_co.triggered.connect(lambda _=False, n=entry.name: self._checkout_proj(n))
-                row_menu.addSeparator()
-            act_del = row_menu.addAction("Remove Project…")
-            act_del.triggered.connect(lambda _=False, n=entry.name: self._delete_proj(n))
-            more_btn.setMenu(row_menu)
-            act_layout.addWidget(more_btn)
+    def _ctx_project_table(self, pos: Any) -> None:
+        item = self.table.itemAt(pos)
+        if item is None:
+            return
+        self.table.selectRow(item.row())
+        pname = self._selected_project_name_in_table()
+        entry = self.hub.get_project(pname) if pname else None
+        if entry is None:
+            return
 
-            self.table.setCellWidget(row_idx, 3, act_widget)
-            self.table.setRowHeight(row_idx, 36)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        menu = QMenu(self)
+        act_open = menu.addAction("Open Project")
+        act_open.triggered.connect(lambda: self._select_proj(entry.name))
+        if entry.archived:
+            act_arch = menu.addAction("Un-archive Project")
+            act_arch.triggered.connect(lambda: self._unarchive_proj(entry.name))
+        else:
+            act_arch = menu.addAction("Archive Project")
+            act_arch.triggered.connect(lambda: self._archive_proj(entry.name))
+        if entry.local_path and Path(entry.local_path).is_dir():
+            act_folder = menu.addAction("Open Folder in Explorer")
+            act_folder.triggered.connect(lambda: open_folder_in_os(Path(entry.local_path)))
+
+        if self.hub.get_vault_status() == VaultStatus.ONLINE:
+            menu.addSeparator()
+            act_push = menu.addAction("Backup to Vault")
+            act_push.triggered.connect(lambda: self._push_proj(entry.name, False))
+            act_off = menu.addAction("Archive && Offload Media (Free Space)")
+            act_off.triggered.connect(lambda: self._archive_and_offload_proj(entry.name))
+            act_co = menu.addAction("Check Out from Vault")
+            act_co.triggered.connect(lambda: self._checkout_proj(entry.name))
+
+        menu.addSeparator()
+        act_del = menu.addAction("Delete Project…")
+        act_del.triggered.connect(lambda: self._delete_proj(entry.name))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _on_row_double_clicked(self, row: int, _col: int) -> None:
         item = self.table.item(row, 0)
         if item is not None:
-            proj_name = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
-            self._select_proj(proj_name)
+            proj_name = str(item.data(Qt.ItemDataRole.UserRole) or "")
+            if proj_name:
+                self._select_proj(proj_name)
+
+    def _open_selected_project(self) -> None:
+        pname = self._selected_project_name_in_table()
+        if pname:
+            self._select_proj(pname)
+
+    def _open_selected_folder(self) -> None:
+        pname = self._selected_project_name_in_table()
+        entry = self.hub.get_project(pname) if pname else None
+        if entry and entry.local_path:
+            open_folder_in_os(Path(entry.local_path))
+
+    def _toggle_archive_selected(self) -> None:
+        pname = self._selected_project_name_in_table()
+        entry = self.hub.get_project(pname) if pname else None
+        if entry is None:
+            return
+        if entry.archived:
+            self._unarchive_proj(entry.name)
+        else:
+            self._archive_proj(entry.name)
+
+    def _archive_proj(self, name: str) -> None:
+        entry = self.hub.archive_project(name)
+        if self.selected_project_name == entry.name:
+            self.selected_project_name = None
+        self._refresh_view()
+        self.feedback_banner.set_feedback(f"✓ Archived '{entry.name}' (local files kept intact)", "ok")
+
+    def _unarchive_proj(self, name: str) -> None:
+        entry = self.hub.unarchive_project(name)
+        self._refresh_view(select_project_name=entry.name)
+        if (
+            self.hub.get_vault_status() == VaultStatus.ONLINE
+            and self.sync.compute_project_presence(entry.name) == FilePresence.REMOTE_ONLY
+        ):
+            self.feedback_banner.set_feedback(
+                f"✓ Un-archived '{entry.name}' (files are on Server Vault — use Vault → Check Out to download)",
+                "info",
+            )
+        else:
+            self.feedback_banner.set_feedback(f"✓ Restored '{entry.name}' to Active projects", "ok")
+
+    def _archive_and_offload_proj(self, name: str) -> None:
+        self.hub.archive_project(name)
+        self._push_proj(name, evict=True)
+
+    def _vault_action_for_selected(self, action: str) -> None:
+        pname = self._selected_project_name_in_table()
+        if not pname:
+            return
+        if action == "backup":
+            self._push_proj(pname, False)
+        elif action == "offload":
+            self._archive_and_offload_proj(pname)
+        elif action == "checkout":
+            self._checkout_proj(pname)
+
+    def _delete_selected_project(self) -> None:
+        pname = self._selected_project_name_in_table()
+        if pname:
+            self._delete_proj(pname)
 
     def _select_proj(self, name: str) -> None:
         self.selected_project_name = name
@@ -1430,11 +1791,21 @@ class ProjectAndVaultManagerDialog(QDialog):
         entry = self.hub.get_project(name)
         if not entry:
             return
+        vault_online = self.hub.get_vault_status() == VaultStatus.ONLINE
+        vault_proj_dir = (self.hub.get_vault_path() / "projects" / entry.name) if (vault_online and self.hub.get_vault_path()) else None
+        has_vault_copy = bool(vault_proj_dir and vault_proj_dir.exists())
+
         box = QMessageBox(self)
-        box.setWindowTitle("Remove Project")
+        box.setWindowTitle("Delete Project")
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setText(f"How would you like to remove project '{entry.name}'?")
+        box.setText(f"How would you like to delete project '{entry.name}'?")
         box.setInformativeText(f"Local folder:\n{entry.local_path}")
+
+        vault_chk: Optional[QCheckBox] = None
+        if has_vault_copy:
+            vault_chk = QCheckBox("Also permanently delete project copy on Server Vault")
+            box.setCheckBox(vault_chk)
+
         unreg_btn = box.addButton("Unregister Only (Keep Files)", QMessageBox.ButtonRole.AcceptRole)
         wipe_btn = box.addButton("Delete Files from Disk", QMessageBox.ButtonRole.DestructiveRole)
         cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
@@ -1442,17 +1813,18 @@ class ProjectAndVaultManagerDialog(QDialog):
         box.exec()
 
         clicked = box.clickedButton()
+        delete_vault = bool(vault_chk and vault_chk.isChecked())
         if clicked is unreg_btn:
-            self.hub.delete_project(entry.name, delete_files=False)
+            self.hub.delete_project(entry.name, delete_files=False, delete_vault_files=delete_vault)
         elif clicked is wipe_btn:
-            self.hub.delete_project(entry.name, delete_files=True)
+            self.hub.delete_project(entry.name, delete_files=True, delete_vault_files=delete_vault)
         else:
             return
 
         if self.selected_project_name == entry.name:
             self.selected_project_name = None
         self._refresh_view()
-        self.feedback_banner.set_feedback(f"Removed project '{entry.name}'", "info")
+        self.feedback_banner.set_feedback(f"Deleted project '{entry.name}'", "info")
 
     def _push_proj(self, name: str, evict: bool) -> None:
         run_with_busy_state(
@@ -1461,12 +1833,12 @@ class ProjectAndVaultManagerDialog(QDialog):
             on_success=lambda _res: (
                 self._refresh_view(),
                 self.feedback_banner.set_feedback(
-                    f"✓ {'Archived' if evict else 'Backed up'} '{name}' to Vault", "ok"
+                    f"✓ {'Archived & offloaded' if evict else 'Backed up'} '{name}' to Vault", "ok"
                 ),
             ),
             on_error=lambda exc: self.feedback_banner.set_feedback(str(exc), "err"),
             disable_widgets=[self.table],
-            busy_message=f"{'Archiving' if evict else 'Backing up'} '{name}'…",
+            busy_message=f"{'Offloading' if evict else 'Backing up'} '{name}'…",
             status_callback=lambda msg: self.feedback_banner.set_feedback(msg, "info"),
         )
 

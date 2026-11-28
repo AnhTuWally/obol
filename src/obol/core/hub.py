@@ -13,6 +13,7 @@ from obol.core.models import (
     ProjectRegistryEntry,
     SoftwareProfile,
     VaultStatus,
+    utc_now_iso,
 )
 from obol.core.storage import atomic_write_toml, load_toml_with_fallback, safe_rmtree
 from obol.core.templates import TemplateManager
@@ -158,14 +159,22 @@ class ObolHub:
                 if raw:
                     pcfg = ProjectConfig.from_dict(raw)
                     existing = self._projects.get(pcfg.name)
-                    if existing is None or existing.local_path != str(pdir.resolve()):
+                    resolved_dir = str(pdir.resolve())
+                    if (
+                        existing is None
+                        or existing.local_path != resolved_dir
+                        or existing.archived != pcfg.archived
+                        or existing.archived_at != pcfg.archived_at
+                    ):
                         self._projects[pcfg.name] = ProjectRegistryEntry(
                             name=pcfg.name,
                             code=pcfg.code,
-                            local_path=str(pdir.resolve()),
+                            local_path=resolved_dir,
                             created_at=pcfg.created_at,
-                            status="active",
+                            status=existing.status if existing else "active",
                             template_used=pcfg.template_used,
+                            archived=pcfg.archived,
+                            archived_at=pcfg.archived_at,
                         )
                         discovered.append(pcfg.name)
         if discovered:
@@ -227,8 +236,19 @@ class ObolHub:
                             created_at=pcfg.created_at,
                             status="on_server",
                             template_used=pcfg.template_used,
+                            archived=pcfg.archived,
+                            archived_at=pcfg.archived_at,
                         )
                         discovered.append(pcfg.name)
+                    else:
+                        existing = self._projects[pcfg.name]
+                        local_toml = Path(existing.local_path) / ".obol" / "project.toml"
+                        if not local_toml.is_file() and (
+                            existing.archived != pcfg.archived or existing.archived_at != pcfg.archived_at
+                        ):
+                            existing.archived = pcfg.archived
+                            existing.archived_at = pcfg.archived_at
+                            discovered.append(pcfg.name)
         if discovered:
             self.save_projects()
         return discovered
@@ -248,10 +268,14 @@ class ObolHub:
             pname = name or pcfg.name
             pcode = code or pcfg.code
             ptpl = pcfg.template_used
+            p_archived = pcfg.archived
+            p_archived_at = pcfg.archived_at
         else:
             pname = name or root_abs.name
             pcode = code or pname[:3].lower()
             ptpl = template_used
+            p_archived = False
+            p_archived_at = ""
 
         entry = ProjectRegistryEntry(
             name=pname,
@@ -259,6 +283,8 @@ class ObolHub:
             local_path=str(root_abs),
             status="active",
             template_used=ptpl,
+            archived=p_archived,
+            archived_at=p_archived_at,
         )
         self._projects[pname] = entry
         self.save_projects()
@@ -272,27 +298,98 @@ class ObolHub:
                 return entry
         return None
 
-    def list_projects(self) -> list[ProjectRegistryEntry]:
+    def list_projects(self, include_archived: bool = True) -> list[ProjectRegistryEntry]:
         self.discover_client_root_projects()
         if self.get_vault_status() == VaultStatus.ONLINE:
             self.discover_vault_projects()
-        return sorted(self._projects.values(), key=lambda x: x.name.lower())
+        entries = list(self._projects.values())
+        if not include_archived:
+            entries = [p for p in entries if not p.archived]
+        return sorted(entries, key=lambda x: x.name.lower())
 
-    def delete_project(self, name_or_code: str, delete_files: bool = False) -> bool:
-        """Unregisters a project from the Hub and optionally deletes its local directory tree."""
+    def list_active_projects(self) -> list[ProjectRegistryEntry]:
+        return self.list_projects(include_archived=False)
+
+    def list_archived_projects(self) -> list[ProjectRegistryEntry]:
+        return [p for p in self.list_projects(include_archived=True) if p.archived]
+
+    def _update_project_toml_archive_state(
+        self,
+        entry: ProjectRegistryEntry,
+        archived: bool,
+        archived_at: str,
+    ) -> None:
+        """Persists archived state to local (and online Vault) .obol/project.toml files when present."""
+        candidate_tomls: list[Path] = []
+        if entry.local_path:
+            candidate_tomls.append(Path(entry.local_path) / ".obol" / "project.toml")
+        if self.get_vault_status() == VaultStatus.ONLINE:
+            vp = self.get_vault_path()
+            if vp is not None:
+                candidate_tomls.append(vp / "projects" / entry.name / ".obol" / "project.toml")
+
+        for proj_toml in candidate_tomls:
+            if proj_toml.is_file():
+                raw = load_toml_with_fallback(proj_toml)
+                if raw is not None:
+                    pcfg = ProjectConfig.from_dict(raw)
+                    pcfg.archived = archived
+                    pcfg.archived_at = archived_at
+                    atomic_write_toml(proj_toml, pcfg.to_dict())
+
+    def archive_project(self, name_or_code: str) -> ProjectRegistryEntry:
+        """Marks a project as archived in both projects.toml and .obol/project.toml without deleting files."""
+        entry = self.get_project(name_or_code)
+        if entry is None:
+            raise KeyError(f"Project '{name_or_code}' is not registered.")
+        ts = entry.archived_at or utc_now_iso()
+        entry.archived = True
+        entry.archived_at = ts
+        self._update_project_toml_archive_state(entry, archived=True, archived_at=ts)
+        self.save_projects()
+        if self.config.last_active_project == entry.name:
+            remaining_active = sorted(k for k, v in self._projects.items() if not v.archived)
+            self.config.last_active_project = remaining_active[0] if remaining_active else ""
+            self.save_config()
+        return entry
+
+    def unarchive_project(self, name_or_code: str) -> ProjectRegistryEntry:
+        """Restores an archived project to active status in both projects.toml and .obol/project.toml."""
+        entry = self.get_project(name_or_code)
+        if entry is None:
+            raise KeyError(f"Project '{name_or_code}' is not registered.")
+        entry.archived = False
+        entry.archived_at = ""
+        self._update_project_toml_archive_state(entry, archived=False, archived_at="")
+        self.save_projects()
+        return entry
+
+    def delete_project(
+        self,
+        name_or_code: str,
+        delete_files: bool = False,
+        delete_vault_files: bool = False,
+    ) -> bool:
+        """Unregisters a project from the Hub and optionally deletes its local and/or Server Vault directory tree."""
         entry = self.get_project(name_or_code)
         if entry is None:
             return False
         self._projects.pop(entry.name, None)
         self.save_projects()
         if self.config.last_active_project == entry.name:
-            remaining = sorted(self._projects.keys())
-            self.config.last_active_project = remaining[0] if remaining else ""
+            remaining_active = sorted(k for k, v in self._projects.items() if not v.archived)
+            self.config.last_active_project = remaining_active[0] if remaining_active else ""
             self.save_config()
         if delete_files and entry.local_path:
             local_dir = Path(entry.local_path)
             if local_dir.exists():
                 safe_rmtree(local_dir)
+        if delete_vault_files and self.get_vault_status() == VaultStatus.ONLINE:
+            vp = self.get_vault_path()
+            if vp is not None:
+                vault_dir = vp / "projects" / entry.name
+                if vault_dir.exists():
+                    safe_rmtree(vault_dir)
         return True
 
     def set_software_profile(self, profile: SoftwareProfile) -> None:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from obol.plugins.reaper_scripts import _lua_long_str
 
-OBOL_INTEGRATION_VERSION = "1.2"
+OBOL_INTEGRATION_VERSION = "1.3.2"
 
 
 def render_resolve_config_lua(
@@ -305,17 +305,53 @@ end
 
 M.json = json
 
-function M.get_resolve()
-  if resolve then return resolve end
+local function try_pm(r)
+  if not r then return nil end
+  local ok, pm = pcall(function() return r:GetProjectManager() end)
+  if ok and pm then return pm end
+  return nil
+end
+
+function M.get_resolve(hint)
+  if try_pm(hint) then return hint end
+  if type(Resolve) == "function" then
+    local ok, r = pcall(Resolve)
+    if ok and try_pm(r) then return r end
+  end
+  if try_pm(resolve) then return resolve end
+  if fusion and fusion.GetResolve then
+    local ok, r = pcall(function() return fusion:GetResolve() end)
+    if ok and try_pm(r) then return r end
+  end
+  if fu and fu.GetResolve then
+    local ok, r = pcall(function() return fu:GetResolve() end)
+    if ok and try_pm(r) then return r end
+  end
   if app and app.GetResolve then
     local ok, r = pcall(function() return app:GetResolve() end)
-    if ok and r then return r end
+    if ok and try_pm(r) then return r end
   end
   if bmd and bmd.scriptapp then
     local ok, r = pcall(bmd.scriptapp, "Resolve")
-    if ok and r then return r end
+    if ok and try_pm(r) then return r end
   end
   return nil
+end
+
+function M.get_pm(res)
+  local pm = try_pm(res)
+  if pm then return pm, res end
+  local fresh = M.get_resolve(nil)
+  pm = try_pm(fresh)
+  if pm then return pm, fresh end
+  error(
+    "DaVinci Resolve ProjectManager is unavailable "
+    .. "(res=" .. tostring(type(res))
+    .. ", resolve=" .. tostring(type(resolve))
+    .. ", Resolve=" .. tostring(type(Resolve))
+    .. ", app=" .. tostring(type(app))
+    .. ", fusion=" .. tostring(type(fusion)) .. ")."
+  )
 end
 
 local function py_quote(s)
@@ -403,52 +439,67 @@ local function extract_preset_names(raw)
   return res
 end
 
+local function is_resolve_obj(v)
+  local tv = type(v)
+  return tv == "userdata" or tv == "table"
+end
+
 function M.walk_media_pool(folder, prefix, out_list)
-  if not folder then return end
-  local fname = folder:GetName() or ""
+  if not is_resolve_obj(folder) then return end
+  local ok_fn, fname = pcall(function() return folder:GetName() end)
+  fname = (ok_fn and fname) or ""
   local curr = (prefix and prefix ~= "") and (prefix .. "/" .. fname) or fname
   local clips = folder:GetClipList()
   if type(clips) == "table" then
     for _, clip in pairs(clips) do
-      local fpath = ""
-      local okp, pval = pcall(function() return clip:GetClipProperty("File Path") end)
-      if okp and pval then fpath = tostring(pval) end
-      local mid = ""
-      if clip.GetMediaId then
-        local okm, mval = pcall(function() return clip:GetMediaId() end)
-        if okm and mval then mid = tostring(mval) end
-      end
-      local obol_meta = {}
-      if clip.GetThirdPartyMetadata then
-        local ok_tp, tp = pcall(function() return clip:GetThirdPartyMetadata() end)
-        if ok_tp and type(tp) == "table" then
-          for mk, mv in pairs(tp) do
-            local sk = tostring(mk)
-            if sk:sub(1, 5) == "obol_" then
-              obol_meta[sk:sub(6)] = mv
+      if is_resolve_obj(clip) then
+        local fpath = ""
+        local okp, pval = pcall(function() return clip:GetClipProperty("File Path") end)
+        if okp and pval then fpath = tostring(pval) end
+        local mid = ""
+        if clip.GetMediaId then
+          local okm, mval = pcall(function() return clip:GetMediaId() end)
+          if okm and mval then mid = tostring(mval) end
+        end
+        local obol_meta = {}
+        if clip.GetThirdPartyMetadata then
+          local ok_tp, tp = pcall(function() return clip:GetThirdPartyMetadata() end)
+          if ok_tp and type(tp) == "table" then
+            for mk, mv in pairs(tp) do
+              local sk = tostring(mk)
+              if sk:sub(1, 5) == "obol_" then
+                obol_meta[sk:sub(6)] = mv
+              end
             end
           end
         end
+        local ok_cn, cname = pcall(function() return clip:GetName() end)
+        out_list[#out_list + 1] = {
+          name = (ok_cn and cname) or "",
+          file_path = M.norm_sep(fpath),
+          bin_path = curr,
+          media_id = mid,
+          obol_meta = obol_meta,
+        }
       end
-      out_list[#out_list + 1] = {
-        name = clip:GetName() or "",
-        file_path = M.norm_sep(fpath),
-        bin_path = curr,
-        media_id = mid,
-        obol_meta = obol_meta,
-      }
     end
   end
   local subs = folder:GetSubFolderList()
   if type(subs) == "table" then
     for _, sub in pairs(subs) do
-      M.walk_media_pool(sub, curr, out_list)
+      if is_resolve_obj(sub) then
+        M.walk_media_pool(sub, curr, out_list)
+      end
     end
   end
 end
 
 function M.collect_context(res, include_clips)
-  local pm = res and res:GetProjectManager()
+  local pm = try_pm(res)
+  if not pm then
+    res = M.get_resolve(res)
+    pm = try_pm(res)
+  end
   local proj = pm and pm:GetCurrentProject()
   local tl = proj and proj:GetCurrentTimeline()
   local mp = proj and proj:GetMediaPool()
@@ -471,10 +522,33 @@ function M.collect_context(res, include_clips)
     M.walk_media_pool(root, "", clips)
   end
 
+  local db_name = ""
+  local db_type = ""
+  local folder_path = ""
+  if pm then
+    if pm.GetCurrentDatabase then
+      local okd, db = pcall(function() return pm:GetCurrentDatabase() end)
+      if okd and type(db) == "table" then
+        db_name = tostring(db.DbName or "")
+        db_type = tostring(db.DbType or "")
+      end
+    end
+    if pm.GetCurrentFolder then
+      local okf, cf = pcall(function() return pm:GetCurrentFolder() end)
+      if okf and cf then
+        local sf = tostring(cf)
+        if sf:lower() ~= "root" then folder_path = sf end
+      end
+    end
+  end
+
   return {
     product_name = (res and res:GetProductName()) or "DaVinci Resolve",
     version = (res and res:GetVersionString()) or "",
     project_name = (proj and proj:GetName()) or "",
+    database_name = db_name,
+    database_type = db_type,
+    folder_path = folder_path,
     timeline_name = (tl and tl:GetName()) or "",
     current_page = (res and res:GetCurrentPage()) or "",
     current_bin = (curr_bin and curr_bin:GetName()) or "",
@@ -496,7 +570,10 @@ local function ensure_bin(mp, bin_path)
     local found = nil
     local subs = curr:GetSubFolderList() or {}
     for _, f in pairs(subs) do
-      if f:GetName() == seg then found = f; break end
+      if is_resolve_obj(f) then
+        local ok_n, fname = pcall(function() return f:GetName() end)
+        if ok_n and fname == seg then found = f; break end
+      end
     end
     if not found then
       found = mp:AddSubFolder(curr, seg)
@@ -509,7 +586,8 @@ local function ensure_bin(mp, bin_path)
 end
 
 function M.exec_import_media(res, params)
-  local pm = res:GetProjectManager()
+  local pm, _r = M.get_pm(res)
+  res = _r or res
   local proj = pm and pm:GetCurrentProject()
   if not proj then error("No DaVinci Resolve project is currently open.") end
   local mp = proj:GetMediaPool()
@@ -524,29 +602,33 @@ function M.exec_import_media(res, params)
   local clips = mp:ImportMedia(paths) or {}
   local metas = params.asset_metas or {}
   local shared_meta = type(params.asset_meta) == "table" and params.asset_meta or nil
+  local valid_clips = {}
   for idx, clip in pairs(clips) do
-    local src_meta = (type(metas[idx]) == "table" and metas[idx]) or shared_meta
-    if type(src_meta) == "table" and next(src_meta) ~= nil then
-      local meta = {}
-      for k, v in pairs(src_meta) do
-        meta["obol_" .. tostring(k)] = tostring(v)
+    if is_resolve_obj(clip) then
+      valid_clips[#valid_clips + 1] = clip
+      local src_meta = (type(metas[idx]) == "table" and metas[idx]) or shared_meta
+      if type(src_meta) == "table" and next(src_meta) ~= nil then
+        local meta = {}
+        for k, v in pairs(src_meta) do
+          meta["obol_" .. tostring(k)] = tostring(v)
+        end
+        pcall(function() clip:SetThirdPartyMetadata(meta) end)
       end
-      pcall(function() clip:SetThirdPartyMetadata(meta) end)
     end
   end
 
-  if params.append_to_timeline and next(clips) ~= nil then
-    mp:AppendToTimeline(clips)
+  if params.append_to_timeline and #valid_clips > 0 then
+    mp:AppendToTimeline(valid_clips)
   end
 
-  local cnt = 0
-  for _ in pairs(clips) do cnt = cnt + 1 end
+  local cnt = #valid_clips
   local curr_folder = mp:GetCurrentFolder()
   return { imported = cnt, bin = (curr_folder and curr_folder:GetName()) or "" }
 end
 
 function M.exec_query_media_pool(res)
-  local pm = res:GetProjectManager()
+  local pm, _r = M.get_pm(res)
+  res = _r or res
   local proj = pm and pm:GetCurrentProject()
   if not proj then error("No DaVinci Resolve project is currently open.") end
   local mp = proj:GetMediaPool()
@@ -556,46 +638,52 @@ function M.exec_query_media_pool(res)
 end
 
 local function walk_replace_clips(folder, rep_map, by_media_id, by_old_path, state)
+  if not is_resolve_obj(folder) then return end
   local clips = folder:GetClipList() or {}
   for _, clip in pairs(clips) do
-    local okp, fpath = pcall(function() return clip:GetClipProperty("File Path") end)
-    local mid = ""
-    if clip.GetMediaId then
-      local okm, mval = pcall(function() return clip:GetMediaId() end)
-      if okm and mval then mid = tostring(mval) end
-    end
-    local upd = (mid ~= "" and by_media_id[mid]) or (okp and fpath and by_old_path[M.norm_key(fpath)]) or nil
-    local target = (upd and upd.target_path) or (okp and fpath and rep_map[M.norm_key(fpath)]) or nil
-    if target and target ~= "" then
-      local ok_rep = false
-      if clip.ReplaceClipPreserveSubClip then
-        local ok1, r1 = pcall(function() return clip:ReplaceClipPreserveSubClip(target) end)
-        ok_rep = ok1 and r1
+    if is_resolve_obj(clip) then
+      local okp, fpath = pcall(function() return clip:GetClipProperty("File Path") end)
+      local mid = ""
+      if clip.GetMediaId then
+        local okm, mval = pcall(function() return clip:GetMediaId() end)
+        if okm and mval then mid = tostring(mval) end
       end
-      if not ok_rep and clip.ReplaceClip then
-        local ok2, r2 = pcall(function() return clip:ReplaceClip(target) end)
-        ok_rep = ok2 and r2
-      end
-      if ok_rep then
-        state.replaced = state.replaced + 1
-        if upd and type(upd.asset_meta) == "table" and next(upd.asset_meta) ~= nil and clip.SetThirdPartyMetadata then
-          local meta = {}
-          for k, v in pairs(upd.asset_meta) do
-            meta["obol_" .. tostring(k)] = tostring(v)
+      local upd = (mid ~= "" and by_media_id[mid]) or (okp and fpath and by_old_path[M.norm_key(fpath)]) or nil
+      local target = (upd and upd.target_path) or (okp and fpath and rep_map[M.norm_key(fpath)]) or nil
+      if target and target ~= "" then
+        local ok_rep = false
+        if clip.ReplaceClipPreserveSubClip then
+          local ok1, r1 = pcall(function() return clip:ReplaceClipPreserveSubClip(target) end)
+          ok_rep = ok1 and r1
+        end
+        if not ok_rep and clip.ReplaceClip then
+          local ok2, r2 = pcall(function() return clip:ReplaceClip(target) end)
+          ok_rep = ok2 and r2
+        end
+        if ok_rep then
+          state.replaced = state.replaced + 1
+          if upd and type(upd.asset_meta) == "table" and next(upd.asset_meta) ~= nil and clip.SetThirdPartyMetadata then
+            local meta = {}
+            for k, v in pairs(upd.asset_meta) do
+              meta["obol_" .. tostring(k)] = tostring(v)
+            end
+            pcall(function() clip:SetThirdPartyMetadata(meta) end)
           end
-          pcall(function() clip:SetThirdPartyMetadata(meta) end)
         end
       end
     end
   end
   local subs = folder:GetSubFolderList() or {}
   for _, sub in pairs(subs) do
-    walk_replace_clips(sub, rep_map, by_media_id, by_old_path, state)
+    if is_resolve_obj(sub) then
+      walk_replace_clips(sub, rep_map, by_media_id, by_old_path, state)
+    end
   end
 end
 
 function M.exec_replace_clips(res, params)
-  local pm = res:GetProjectManager()
+  local pm, _r = M.get_pm(res)
+  res = _r or res
   local proj = pm and pm:GetCurrentProject()
   if not proj then error("No DaVinci Resolve project is currently open.") end
   local mp = proj:GetMediaPool()
@@ -621,7 +709,8 @@ function M.exec_replace_clips(res, params)
 end
 
 function M.exec_render_deliver_job(res, params)
-  local pm = res:GetProjectManager()
+  local pm, _r = M.get_pm(res)
+  res = _r or res
   local proj = pm and pm:GetCurrentProject()
   if not proj then error("No DaVinci Resolve project is currently open.") end
   local out_dir = params.output_dir
@@ -659,7 +748,8 @@ function M.exec_render_deliver_job(res, params)
 end
 
 function M.exec_render_quick_export(res, params)
-  local pm = res:GetProjectManager()
+  local pm, _r = M.get_pm(res)
+  res = _r or res
   local proj = pm and pm:GetCurrentProject()
   if not proj then error("No DaVinci Resolve project is currently open.") end
   local out_dir = params.output_dir
@@ -681,7 +771,8 @@ function M.exec_render_quick_export(res, params)
 end
 
 function M.exec_stage_deliver_page(res, params)
-  local pm = res:GetProjectManager()
+  local pm, _r = M.get_pm(res)
+  res = _r or res
   local proj = pm and pm:GetCurrentProject()
   if not proj then error("No DaVinci Resolve project is currently open.") end
   local out_dir = params.output_dir
@@ -704,7 +795,8 @@ function M.exec_stage_deliver_page(res, params)
 end
 
 function M.exec_export_current_still(res, params)
-  local pm = res:GetProjectManager()
+  local pm, _r = M.get_pm(res)
+  res = _r or res
   local proj = pm and pm:GetCurrentProject()
   if not proj then error("No DaVinci Resolve project is currently open.") end
   local out_file = params.output_file
@@ -716,21 +808,277 @@ function M.exec_export_current_still(res, params)
   return { output_file = M.norm_sep(out_file) }
 end
 
+local function navigate_pm(pm, params, create_folders)
+  local cur_db_name = ""
+  local cur_db_type = ""
+  if pm.GetCurrentDatabase then
+    local okd, db = pcall(function() return pm:GetCurrentDatabase() end)
+    if okd and type(db) == "table" then
+      cur_db_name = tostring(db.DbName or "")
+      cur_db_type = tostring(db.DbType or "")
+    end
+  end
+
+  local want_db = tostring(params.database_name or "")
+  local want_type = tostring(params.database_type or "")
+  if want_db ~= "" and want_db ~= cur_db_name and pm.SetCurrentDatabase then
+    local target = { DbName = want_db, DbType = (want_type ~= "" and want_type or "Disk") }
+    if want_type == "" and pm.GetDatabaseList then
+      local okl, dbs = pcall(function() return pm:GetDatabaseList() end)
+      if okl and type(dbs) == "table" then
+        for _, item in pairs(dbs) do
+          if type(item) == "table" and tostring(item.DbName or "") == want_db then
+            target = item
+            break
+          end
+        end
+      end
+    end
+    local ok_sw = pm:SetCurrentDatabase(target)
+    if not ok_sw then
+      error("Failed to switch Resolve Project Library to '" .. want_db .. "'.")
+    end
+    cur_db_name = tostring(target.DbName or want_db)
+    cur_db_type = tostring(target.DbType or want_type)
+  end
+
+  local raw_folder = tostring(params.folder_path or "")
+  local clean_folder = M.norm_sep(raw_folder):gsub("^/+", ""):gsub("/+$", "")
+  if clean_folder ~= "" then
+    if pm.GotoRootFolder then pm:GotoRootFolder() end
+    for seg in clean_folder:gmatch("[^/]+") do
+      local ok_open = pm.OpenFolder and pm:OpenFolder(seg)
+      if not ok_open then
+        if create_folders and pm.CreateFolder then
+          pm:CreateFolder(seg)
+          ok_open = pm.OpenFolder and pm:OpenFolder(seg)
+        end
+        if not ok_open then
+          error("Failed to open Resolve Project Manager folder '" .. clean_folder .. "'.")
+        end
+      end
+    end
+  elseif raw_folder == "/" and pm.GotoRootFolder then
+    pm:GotoRootFolder()
+  end
+
+  local cur_folder = ""
+  if pm.GetCurrentFolder then
+    local okf, cf = pcall(function() return pm:GetCurrentFolder() end)
+    if okf and cf then
+      local sf = tostring(cf)
+      if sf:lower() ~= "root" then cur_folder = sf end
+    end
+  end
+  return {
+    database_name = cur_db_name,
+    database_type = cur_db_type,
+    folder_path = (clean_folder ~= "" and clean_folder or cur_folder),
+  }
+end
+
+function M.exec_list_projects(res, params)
+  local pm, _r = M.get_pm(res)
+  res = _r or res
+  if not pm then error("Resolve Project Manager is unavailable.") end
+  local nav = navigate_pm(pm, params or {}, false)
+  local dbs = M.empty_array()
+  if pm.GetDatabaseList then
+    local okl, raw_dbs = pcall(function() return pm:GetDatabaseList() end)
+    if okl and type(raw_dbs) == "table" then
+      for _, item in pairs(raw_dbs) do
+        if type(item) == "table" and item.DbName then
+          dbs[#dbs + 1] = { DbName = tostring(item.DbName), DbType = tostring(item.DbType or "") }
+        end
+      end
+    end
+  end
+  local projects = M.empty_array()
+  local raw_p = pm:GetProjectListInCurrentFolder() or {}
+  for k, p in pairs(raw_p) do
+    if type(k) == "number" and type(p) == "string" and p ~= "" then projects[#projects + 1] = p end
+  end
+  local folders = M.empty_array()
+  if pm.GetFolderListInCurrentFolder then
+    local raw_f = pm:GetFolderListInCurrentFolder() or {}
+    for k, f in pairs(raw_f) do
+      if type(k) == "number" and type(f) == "string" and f ~= "" then folders[#folders + 1] = f end
+    end
+  end
+  local cur_proj = pm:GetCurrentProject()
+  return {
+    database_name = nav.database_name,
+    database_type = nav.database_type,
+    folder_path = nav.folder_path,
+    databases = dbs,
+    folders = folders,
+    projects = projects,
+    current_project = (cur_proj and cur_proj:GetName()) or "",
+  }
+end
+
+function M.exec_open_project(res, params)
+  local pm, _r = M.get_pm(res)
+  res = _r or res
+  if not pm then error("Resolve Project Manager is unavailable.") end
+  local pname = tostring(params.project_name or "")
+  if pname == "" then error("Missing project_name for open_project.") end
+  local create_if_missing = (params.create_if_missing == true)
+  local seed_drp = tostring(params.seed_drp or "")
+  local nav = navigate_pm(pm, params or {}, create_if_missing)
+
+  local cur_proj = pm:GetCurrentProject()
+  if cur_proj and cur_proj:GetName() == pname then
+    return {
+      opened = true, created = false, imported = false, already_open = true,
+      project_name = pname, database_name = nav.database_name,
+      database_type = nav.database_type, folder_path = nav.folder_path,
+    }
+  end
+
+  local loaded = pm:LoadProject(pname)
+  if loaded then
+    return {
+      opened = true, created = false, imported = false, already_open = false,
+      project_name = pname, database_name = nav.database_name,
+      database_type = nav.database_type, folder_path = nav.folder_path,
+    }
+  end
+
+  if create_if_missing then
+    if seed_drp ~= "" and M.file_exists(seed_drp) and pm.ImportProject then
+      local ok_imp = pm:ImportProject(seed_drp, pname)
+      if ok_imp and pm:LoadProject(pname) then
+        return {
+          opened = true, created = true, imported = true, already_open = false,
+          project_name = pname, database_name = nav.database_name,
+          database_type = nav.database_type, folder_path = nav.folder_path,
+        }
+      end
+    end
+    local created = pm:CreateProject(pname)
+    if created then
+      return {
+        opened = true, created = true, imported = false, already_open = false,
+        project_name = pname, database_name = nav.database_name,
+        database_type = nav.database_type, folder_path = nav.folder_path,
+      }
+    end
+    error("Failed to create DaVinci Resolve project '" .. pname .. "'.")
+  end
+
+  return {
+    opened = false, missing = true, project_name = pname,
+    database_name = nav.database_name, database_type = nav.database_type,
+    folder_path = nav.folder_path,
+  }
+end
+
+function M.exec_create_project(res, params)
+  local pm, _r = M.get_pm(res)
+  res = _r or res
+  if not pm then error("Resolve Project Manager is unavailable.") end
+  local pname = tostring(params.project_name or "")
+  if pname == "" then error("Missing project_name for create_project.") end
+  local seed_drp = tostring(params.seed_drp or "")
+  local nav = navigate_pm(pm, params or {}, true)
+
+  if seed_drp ~= "" and M.file_exists(seed_drp) and pm.ImportProject then
+    local ok_imp = pm:ImportProject(seed_drp, pname)
+    if not ok_imp then error("Resolve failed to import seed .drp as '" .. pname .. "'.") end
+    if not pm:LoadProject(pname) then error("Imported '" .. pname .. "', but failed to load it.") end
+    return {
+      created = true, imported = true, opened = true, project_name = pname,
+      database_name = nav.database_name, database_type = nav.database_type, folder_path = nav.folder_path,
+    }
+  end
+
+  local created = pm:CreateProject(pname)
+  if not created then
+    error("Resolve could not create project '" .. pname .. "' (it may already exist).")
+  end
+  return {
+    created = true, imported = false, opened = true, project_name = pname,
+    database_name = nav.database_name, database_type = nav.database_type, folder_path = nav.folder_path,
+  }
+end
+
+function M.exec_import_project_drp(res, params)
+  local pm, _r = M.get_pm(res)
+  res = _r or res
+  if not pm then error("Resolve Project Manager is unavailable.") end
+  local drp_path = tostring(params.drp_path or "")
+  local pname = tostring(params.project_name or "")
+  local open_after = (params.open_after ~= false)
+  if drp_path == "" or not M.file_exists(drp_path) then
+    error(".drp file not found: " .. drp_path)
+  end
+  local nav = navigate_pm(pm, params or {}, true)
+  local ok_imp = (pname ~= "") and pm:ImportProject(drp_path, pname) or pm:ImportProject(drp_path)
+  if not ok_imp then
+    error("Resolve failed to import .drp as '" .. pname .. "'.")
+  end
+  local opened = false
+  if open_after and pname ~= "" then
+    opened = pm:LoadProject(pname) and true or false
+  end
+  return {
+    imported = true, opened = opened, project_name = pname, drp_path = M.norm_sep(drp_path),
+    database_name = nav.database_name, database_type = nav.database_type, folder_path = nav.folder_path,
+  }
+end
+
+function M.process_pending_open(res)
+  local pending_path = M.CONFIG.BRIDGE_DIR .. "/pending_open.json"
+  if not M.file_exists(pending_path) then return false, nil end
+  local raw = M.read_file(pending_path)
+  os.remove(pending_path)
+  if not raw or raw == "" then return false, nil end
+  local req = M.json.decode(raw)
+  if type(req) ~= "table" or not req.project_name or req.project_name == "" then
+    return false, nil
+  end
+  local ok, result = pcall(M.exec_open_project, res, req)
+  if ok and type(result) == "table" and result.missing and req.latest_drp and M.file_exists(req.latest_drp) then
+    local ok2, res2 = pcall(M.exec_import_project_drp, res, {
+      drp_path = req.latest_drp,
+      project_name = req.project_name,
+      database_name = req.database_name,
+      database_type = req.database_type,
+      folder_path = req.folder_path,
+      open_after = true,
+    })
+    return ok2, res2
+  end
+  return ok, result
+end
+
 function M.exec_export_project_drp(res, params)
-  local pm = res:GetProjectManager()
+  local pm, _r = M.get_pm(res)
+  res = _r or res
   local proj = pm and pm:GetCurrentProject()
   if not proj then error("No DaVinci Resolve project is currently open.") end
   local out_file = params.output_file
   if not out_file or out_file == "" then error("Missing output_file") end
   local parent = out_file:match("^(.*)[/\\][^/\\]+$")
   if parent then M.ensure_dir(parent) end
-  local ok = pm:ExportProject(proj:GetName(), out_file, params.with_stills_and_luts ~= false)
+  if params.save_first ~= false and pm.SaveProject then
+    pcall(function() pm:SaveProject() end)
+  end
+  local target_proj = (params.project_name and params.project_name ~= "") and params.project_name or proj:GetName()
+  local ok = pm:ExportProject(target_proj, out_file, params.with_stills_and_luts ~= false)
   if not ok then error("Resolve failed to export .drp snapshot.") end
-  return { output_file = M.norm_sep(out_file) }
+  return { output_file = M.norm_sep(out_file), project_name = target_proj }
 end
 
 function M.dispatch(res, action, params)
-  if action == "import_media" then return M.exec_import_media(res, params)
+  local _pm, valid_res = M.get_pm(res)
+  res = valid_res or res
+  if action == "list_projects" then return M.exec_list_projects(res, params)
+  elseif action == "open_project" then return M.exec_open_project(res, params)
+  elseif action == "create_project" then return M.exec_create_project(res, params)
+  elseif action == "import_project_drp" then return M.exec_import_project_drp(res, params)
+  elseif action == "import_media" then return M.exec_import_media(res, params)
   elseif action == "query_media_pool" then return M.exec_query_media_pool(res)
   elseif action == "replace_media_pool_clips" then return M.exec_replace_clips(res, params)
   elseif action == "render_deliver_job" then return M.exec_render_deliver_job(res, params)
@@ -758,7 +1106,7 @@ def _load_lib_preamble(lib_rel_path: str) -> str:
 
 def render_resolve_import_action_lua() -> str:
     return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
-local res = obol.get_resolve()
+local res = obol.get_resolve(resolve)
 if not res then return end
 
 local tmp_dir = obol.CONFIG.BRIDGE_DIR .. "/tmp"
@@ -793,7 +1141,7 @@ end
 
 def render_resolve_publish_action_lua(lib_rel_path: str = "Obol/obol_resolve_lib.lua") -> str:
     return _load_lib_preamble(lib_rel_path) + r'''
-local res = obol.get_resolve()
+local res = obol.get_resolve(resolve)
 if not res then return end
 
 local tmp_dir = obol.CONFIG.BRIDGE_DIR .. "/tmp"
@@ -872,7 +1220,7 @@ end
 
 def render_resolve_live_bridge_lua() -> str:
     return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
-local res = obol.get_resolve()
+local res = obol.get_resolve(resolve)
 if not res then return end
 
 local bridge_dir = obol.CONFIG.BRIDGE_DIR
@@ -894,9 +1242,11 @@ local function write_state(connected)
 end
 
 write_state(true)
+pcall(obol.process_pending_open, res)
 local last_hb = os.time()
 
 while not obol.file_exists(stop_flag) do
+  pcall(obol.process_pending_open, res)
   local files = {}
   local listed = obol.list_dir_files(inbox_dir)
   for fname, _ in pairs(listed) do
@@ -945,11 +1295,11 @@ obol.write_atomic(obol.CONFIG.BRIDGE_DIR .. "/stop.flag", "stop\n")
 
 def render_resolve_open_studio_lua() -> str:
     return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
-local res = obol.get_resolve()
+local res = obol.get_resolve(resolve)
 local proj_name = ""
 if res then
-  local pm = res:GetProjectManager()
-  local proj = pm and pm:GetCurrentProject()
+  local ok_pm, pm = pcall(function() return res:GetProjectManager() end)
+  local proj = (ok_pm and pm) and pm:GetCurrentProject()
   if proj then proj_name = proj:GetName() or "" end
 end
 
@@ -975,7 +1325,119 @@ obol.run_obol_cli(args, false, true)
 '''
 
 
+def render_resolve_open_linked_lua() -> str:
+    return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
+local res = obol.get_resolve(resolve)
+if not res then return end
+
+local handled, result = obol.process_pending_open(res)
+if handled then
+  if type(result) == "table" and result.project_name then
+    print("[Obol] Opened Resolve project: " .. tostring(result.project_name))
+  end
+  return
+end
+
+local tmp_dir = obol.CONFIG.BRIDGE_DIR .. "/tmp"
+obol.ensure_dir(tmp_dir)
+local uid = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
+local ctx_file = tmp_dir .. "/ctx_" .. uid .. ".json"
+local res_file = tmp_dir .. "/res_" .. uid .. ".json"
+
+local ctx = obol.collect_context(res, false)
+local ok_list, listing = pcall(obol.exec_list_projects, res, {})
+if ok_list and type(listing) == "table" then
+  ctx.projects = listing.projects
+  ctx.databases = listing.databases
+  ctx.folders = listing.folders
+end
+obol.write_atomic(ctx_file, obol.json.encode(ctx))
+
+obol.run_obol_cli({
+  "resolve", "ui", "--mode", "projects",
+  "--context-file", ctx_file,
+  "--result-file", res_file,
+}, false, false)
+
+os.remove(ctx_file)
+local raw = obol.read_file(res_file)
+os.remove(res_file)
+if not raw or raw == "" then return end
+
+local plan = obol.json.decode(raw)
+if type(plan) == "table" and plan.action then
+  local ok, err = pcall(obol.dispatch, res, plan.action, plan.params or {})
+  if not ok then
+    print("[Obol] Open project error: " .. tostring(err))
+  end
+end
+'''
+
+
+def render_resolve_snapshot_drp_lua() -> str:
+    return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
+local res = obol.get_resolve(resolve)
+if not res then return end
+
+local pm, _r = obol.get_pm(res)
+res = _r or res
+local proj = pm and pm:GetCurrentProject()
+if not proj then
+  print("[Obol] No DaVinci Resolve project is currently open.")
+  return
+end
+
+local proj_name = proj:GetName() or ""
+local bind_raw = obol.read_file(obol.CONFIG.BRIDGE_DIR .. "/project_bindings.json")
+local binding = nil
+if bind_raw and bind_raw ~= "" then
+  local binds = obol.json.decode(bind_raw)
+  if type(binds) == "table" and type(binds[proj_name]) == "table" then
+    binding = binds[proj_name]
+  end
+end
+
+if not binding or not binding.project_name or not binding.component_path then
+  print("[Obol] Resolve project '" .. proj_name .. "' is not linked to an Obol component. Opening Export/Link dialog...")
+  local tmp_dir = obol.CONFIG.BRIDGE_DIR .. "/tmp"
+  obol.ensure_dir(tmp_dir)
+  local uid = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
+  local ctx_file = tmp_dir .. "/ctx_" .. uid .. ".json"
+  local ctx = obol.collect_context(res, false)
+  obol.write_atomic(ctx_file, obol.json.encode(ctx))
+  obol.run_obol_cli({ "resolve", "ui", "--mode", "projects", "--context-file", ctx_file }, false, false)
+  os.remove(ctx_file)
+  return
+end
+
+local tmp_dir = obol.CONFIG.BRIDGE_DIR .. "/tmp"
+obol.ensure_dir(tmp_dir)
+local uid = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
+local snap_path = tmp_dir .. "/snapshot_" .. uid .. ".drp"
+local ok_exp, err_exp = pcall(obol.exec_export_project_drp, res, {
+  output_file = snap_path,
+  with_stills_and_luts = true,
+  save_first = true,
+})
+if not ok_exp or not obol.file_exists(snap_path) then
+  print("[Obol] Snapshot export failed: " .. tostring(err_exp))
+  return
+end
+
+obol.run_obol_cli({
+  "work", "ingest", snap_path,
+  "-p", binding.project_name,
+  "-t", binding.component_path,
+  "-m", "Resolve .drp snapshot (" .. proj_name .. ")",
+}, false, false)
+os.remove(snap_path)
+print("[Obol] Saved .drp snapshot to " .. binding.project_name .. " / " .. binding.component_path)
+'''
+
+
 RESOLVE_UTILITY_SCRIPTS: dict[str, object] = {
+    "Obol - Open Linked Project.lua": render_resolve_open_linked_lua,
+    "Obol - Snapshot Working .drp.lua": render_resolve_snapshot_drp_lua,
     "Obol - Load Media into Media Pool.lua": render_resolve_import_action_lua,
     "Obol - Export and Publish.lua": render_resolve_publish_action_lua,
     "Obol - Live Bridge.lua": render_resolve_live_bridge_lua,

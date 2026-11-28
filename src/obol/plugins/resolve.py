@@ -31,6 +31,11 @@ class ResolvePlugin:
     def get_inspector_actions(self, ctx: TaskContext) -> list[PluginAction]:
         return [
             PluginAction(
+                "resolve_link",
+                "Link / Create Resolve Project...",
+                "Link this Obol component to a live DaVinci Resolve project or create a new one",
+            ),
+            PluginAction(
                 "resolve_import",
                 "Load Media into Resolve Media Pool",
                 "Import repo/ or published/ media into the running DaVinci Resolve Media Pool",
