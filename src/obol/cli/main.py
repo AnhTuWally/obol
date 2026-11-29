@@ -635,6 +635,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_iui = int_sub.add_parser("ui", help="Launch the unified DCC Integrations Manager window")
     p_iui.add_argument("--dcc", default="", choices=["", "reaper", "resolve", "filmcraft"], help="Initial DCC to select")
 
+    # obol derive
+    p_der = sub.add_parser("derive", help="Convert or derive a new representation from a repo/ or published/ file")
+    der_sub = p_der.add_subparsers(dest="derive_cmd")
+
+    p_dops = der_sub.add_parser("ops", help="List available conversion/derive operations")
+    p_dops.add_argument("--ext", default="", help="Filter by source file extension (e.g. .mp4, .wav)")
+    p_dops.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_drun = der_sub.add_parser("run", help="Run a conversion/derive operation and register the output")
+    p_drun.add_argument("-p", "--project", help="Project name or code")
+    p_drun.add_argument("-t", "--task", required=True, help="Source component path")
+    src_grp = p_drun.add_mutually_exclusive_group(required=True)
+    src_grp.add_argument("--from-repo", help="Source repo asset path (e.g. references/clip)")
+    src_grp.add_argument("--from-publish", help="Source published deliverable name (e.g. main)")
+    p_drun.add_argument("--version", type=int, help="Source version number (defaults to latest)")
+    p_drun.add_argument("--file", default="", help="Specific filename or rel_path inside a multi-file release")
+    p_drun.add_argument("--op", required=True, help="Operation ID (see `obol derive ops`)")
+    p_drun.add_argument("--opt", action="append", default=[], help="Operation option key=value (repeatable)")
+    p_drun.add_argument(
+        "--to",
+        choices=["same-release", "published", "repo"],
+        default="",
+        help="Destination mode (defaults to smart mode based on source)",
+    )
+    p_drun.add_argument("--target-task", default="", help="Destination component path (defaults to source component)")
+    p_drun.add_argument("--deliverable", default="", help="Deliverable name when --to published")
+    p_drun.add_argument("--into-version", type=int, help="Existing release version to append to when --to published")
+    p_drun.add_argument("--label", default="", help="Optional output label for published outputs")
+    p_drun.add_argument("--asset", default="", help="Explicit repo asset path when --to repo")
+    p_drun.add_argument("-m", "--comment", default="", help="Note/comment for the derived output")
+    p_drun.add_argument("--tag", action="append", default=[], help="Tag (can be specified multiple times)")
+    p_drun.add_argument("--json", action="store_true", help="Output JSON")
+
     # obol gui
     p_gui = sub.add_parser("gui", help="Launch the 3-Pane Obol Desktop GUI")
     p_gui.add_argument("-p", "--project", default="", help="Initial project name to open")
@@ -2246,6 +2279,174 @@ def run_cli(argv: Optional[list[str]] = None, hub: Optional[ObolHub] = None) -> 
             from obol.gui.integrations_dialog import launch_integrations_manager
 
             return launch_integrations_manager(active_hub, initial_dcc=args.dcc)
+
+    if args.command == "derive":
+        from obol.core.derive import (
+            DeriveDestination,
+            execute_derive,
+            get_operation,
+            list_operations,
+            resolve_source_from_snapshot,
+            suggest_destination,
+            suggest_repo_asset_path,
+        )
+        from obol.core.storage import load_component_snapshot
+
+        if args.derive_cmd == "ops" or not args.derive_cmd:
+            ops = list_operations(getattr(args, "ext", "") or None)
+            if getattr(args, "json", False):
+                payload = [
+                    {
+                        "id": op.id,
+                        "label": op.label,
+                        "category": op.category,
+                        "description": op.description,
+                        "input_extensions": sorted(op.input_extensions),
+                        "output_extension": op.output_extension,
+                        "options": [
+                            {
+                                "key": o.key,
+                                "label": o.label,
+                                "kind": o.kind,
+                                "default": o.default,
+                                "choices": [{"value": v, "label": l} for v, l in o.choices],
+                            }
+                            for o in op.options
+                        ],
+                    }
+                    for op in ops
+                ]
+                print(json.dumps({"operations": payload}))
+            else:
+                for op in ops:
+                    exts = ", ".join(sorted(op.input_extensions))
+                    opt_keys = ", ".join(o.key for o in op.options) or "none"
+                    print(f"- {op.id}: {op.label} [{exts} -> {op.output_extension}] (options: {opt_keys})")
+            return 0
+
+        if args.derive_cmd == "run":
+            _pname, proot = _resolve_project_root(active_hub, args.project)
+            try:
+                op = get_operation(args.op)
+                src_snap = load_component_snapshot(proot, args.task)
+                if args.from_repo:
+                    source = resolve_source_from_snapshot(
+                        proot,
+                        args.task,
+                        src_snap,
+                        kind="repo",
+                        asset_path=args.from_repo,
+                        version=args.version,
+                        rel_path=args.file,
+                    )
+                else:
+                    source = resolve_source_from_snapshot(
+                        proot,
+                        args.task,
+                        src_snap,
+                        kind="published",
+                        deliverable_path=args.from_publish,
+                        version=args.version,
+                        rel_path=args.file,
+                    )
+
+                if not op.supports_extension(source.abs_path.suffix):
+                    raise ValueError(
+                        f"Operation '{op.id}' does not support '{source.abs_path.suffix}' files."
+                    )
+
+                opts: dict[str, str] = {}
+                for raw_opt in args.opt:
+                    if "=" not in raw_opt:
+                        raise ValueError(f"Invalid --opt '{raw_opt}' (expected key=value).")
+                    ok_key, ok_val = raw_opt.split("=", 1)
+                    opts[ok_key.strip()] = ok_val.strip()
+
+                target_comp = args.target_task.strip() or source.component_path
+                if args.to:
+                    mode = "same_release" if args.to == "same-release" else args.to
+                    if mode == "same_release":
+                        if source.kind != "published" or source.deliverable_path == "__legacy__":
+                            raise ValueError("--to same-release requires a named published release source.")
+                        dest = DeriveDestination(
+                            mode="same_release",
+                            component_path=source.component_path,
+                            deliverable_name=source.deliverable_path,
+                            target_version=source.version,
+                            output_label=args.label.strip(),
+                            comment=args.comment,
+                            tags=list(args.tag),
+                        )
+                    elif mode == "published":
+                        dest = DeriveDestination(
+                            mode="published",
+                            component_path=target_comp,
+                            deliverable_name=args.deliverable.strip() or "main",
+                            target_version=args.into_version,
+                            output_label=args.label.strip(),
+                            comment=args.comment,
+                            tags=list(args.tag),
+                        )
+                    else:
+                        t_snap = load_component_snapshot(proot, target_comp)
+                        asset_p = args.asset.strip() or suggest_repo_asset_path(ws, t_snap, source, op)
+                        dest = DeriveDestination(
+                            mode="repo",
+                            component_path=target_comp,
+                            asset_path=asset_p,
+                            comment=args.comment,
+                            tags=list(args.tag),
+                        )
+                else:
+                    dest = suggest_destination(ws, source, op)
+                    if target_comp != source.component_path:
+                        dest.component_path = target_comp
+                        if dest.mode == "same_release":
+                            dest.mode = "published"
+                            dest.target_version = args.into_version
+                        if dest.mode == "repo" and not args.asset.strip():
+                            t_snap = load_component_snapshot(proot, target_comp)
+                            dest.asset_path = suggest_repo_asset_path(ws, t_snap, source, op)
+                    if args.deliverable.strip():
+                        dest.mode = "published"
+                        dest.deliverable_name = args.deliverable.strip()
+                        dest.target_version = args.into_version
+                    if args.asset.strip():
+                        dest.mode = "repo"
+                        dest.asset_path = args.asset.strip()
+                    if args.label.strip():
+                        dest.output_label = args.label.strip()
+                    if args.comment:
+                        dest.comment = args.comment
+                    if args.tag:
+                        dest.tags = list(args.tag)
+
+                result = execute_derive(ws, source, op, dest, options=opts)
+            except Exception as exc:
+                if args.json:
+                    print(json.dumps({"ok": False, "error": str(exc)}))
+                    return 1
+                raise SystemExit(f"Error: {exc}")
+
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "op_id": result.operation.id,
+                            "source": result.source.source_ref(),
+                            "target_component": result.destination.component_path,
+                            "output_rel_path": result.output_rel_path,
+                            "output_abs_path": str(result.output_abs_path),
+                            "version": result.bundle.version,
+                            "asset_path": result.asset_path,
+                            "deliverable_path": result.deliverable_path,
+                        }
+                    )
+                )
+            else:
+                print(f"Derived {result.destination.component_path}/{result.output_rel_path} ({result.operation.label})")
+            return 0
 
     if args.command == "gui":
         from obol.gui.app import launch_gui

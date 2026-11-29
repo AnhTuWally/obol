@@ -1939,6 +1939,8 @@ class ObolWorkspace:
                                 "note": bundle.comment,
                                 "author": asset.author,
                                 "license": asset.license,
+                                "tags": list(asset.tags),
+                                "thumbnail": str(asset.custom.get("thumbnail") or ""),
                                 "exists": fpath.is_file(),
                             })
 
@@ -1966,6 +1968,8 @@ class ObolWorkspace:
                             "file_type": tf.file_type or fpath.suffix.lstrip(".").lower(),
                             "output_label": tf.output_label,
                             "note": bundle.comment,
+                            "tags": list(bundle.tags),
+                            "thumbnail": str(bundle.custom.get("thumbnail") or ""),
                             "source_working_version": bundle.source_working_version,
                             "exists": fpath.is_file(),
                         })
@@ -1995,6 +1999,8 @@ class ObolWorkspace:
                             "file_type": tf.file_type or fpath.suffix.lstrip(".").lower(),
                             "output_label": tf.output_label,
                             "note": bundle.comment,
+                            "tags": list(bundle.tags),
+                            "thumbnail": str(bundle.custom.get("thumbnail") or ""),
                             "source_working_version": bundle.source_working_version,
                             "exists": fpath.is_file(),
                         })

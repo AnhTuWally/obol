@@ -5,12 +5,16 @@ Mixed into `ObolMainWindow` (see app.py); methods rely on widgets and state crea
 from __future__ import annotations
 
 
+from pathlib import Path
+from typing import Any, Optional
+
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtWidgets import (
     QApplication,
     QMenu,
 )
 
+from obol.core.derive import list_operations
 from obol.core.storage import load_component_snapshot
 from obol.gui.component_tree import (
     KIND_ROLE,
@@ -31,6 +35,24 @@ from obol.gui.tokens import (
 
 
 class ContextMenusMixin:
+    def _add_derive_submenu(self, menu: QMenu, file_path: Optional[Path]) -> dict[Any, str]:
+        """Adds a 'Convert / Derive' submenu populated with ops compatible with file_path."""
+        if file_path is None:
+            return {}
+        ops = list_operations(file_path.suffix)
+        if not ops:
+            return {}
+        sub = menu.addMenu("Convert / Derive")
+        sub.setIcon(get_icon("convert", TEXT_SECONDARY, ICON_SM))
+        mapping: dict[Any, str] = {}
+        for op in ops:
+            act = sub.addAction(op.label)
+            mapping[act] = op.id
+        sub.addSeparator()
+        act_cfg = sub.addAction("Configure…")
+        mapping[act_cfg] = ""
+        return mapping
+
     def _ctx_component_tree(self, pos: QPoint) -> None:
         item = self.component_tree.itemAt(pos)
         menu = QMenu(self)
@@ -140,6 +162,8 @@ class ContextMenusMixin:
         is_resolve = bool(self.active_snapshot and self.active_snapshot.software == "resolve")
         menu = QMenu(self)
         act_open = menu.addAction("Open in Resolve" if is_resolve else f"Open v{ver:03d}")
+        act_ql = menu.addAction("Quick Preview\tSpace")
+        act_ql.setIcon(get_icon("eye", TEXT_SECONDARY, ICON_SM))
         act_resolve_restore = menu.addAction(f"Restore v{ver:03d}…") if is_resolve else None
         r_linked = bool(is_resolve and self.active_snapshot and self.active_snapshot.resolve_link)
         act_resolve_link = (
@@ -171,6 +195,12 @@ class ContextMenusMixin:
         act_copy_meta = menu.addAction("Copy Metadata")
         act_paste_meta = menu.addAction("Paste Metadata")
         act_paste_meta.setEnabled(bool(self._read_copied_metadata_payload(check_clipboard=False)))
+        act_set_thumb = menu.addAction("Set Custom Thumbnail…")
+        has_w_thumb = bool(
+            self.active_snapshot
+            and any(v.version == ver and v.custom.get("thumbnail") for v in self.active_snapshot.working_versions)
+        )
+        act_clear_thumb = menu.addAction("Clear Custom Thumbnail") if has_w_thumb else None
         menu.addSeparator()
         act_exp = menu.addAction("Open Version Folder in Explorer")
         act_copy = menu.addAction("Copy Primary File Path")
@@ -179,6 +209,8 @@ class ContextMenusMixin:
         chosen = menu.exec(self.working_list.viewport().mapToGlobal(pos))
         if chosen == act_open:
             self._action_launch_working(ver)
+        elif chosen == act_ql:
+            self._action_quick_look()
         elif act_resolve_restore is not None and chosen == act_resolve_restore:
             self._action_restore_resolve_snapshot(ver)
         elif act_resolve_link is not None and chosen == act_resolve_link:
@@ -208,6 +240,10 @@ class ContextMenusMixin:
             self._action_copy_metadata()
         elif chosen == act_paste_meta:
             self._action_paste_metadata(merge=False)
+        elif chosen == act_set_thumb:
+            self._action_set_custom_thumbnail()
+        elif act_clear_thumb is not None and chosen == act_clear_thumb:
+            self._action_clear_custom_thumbnail()
         elif chosen == act_exp:
             self._action_open_in_explorer()
         elif chosen == act_copy:
@@ -242,6 +278,15 @@ class ContextMenusMixin:
         selected_assets = self._selected_repo_asset_paths()
         act_open_latest = menu.addAction("Open Latest Version")
         act_new_v = menu.addAction("+ Ingest New Version…")
+        latest_repo_file: Optional[Path] = None
+        if len(selected_assets) <= 1 and self.active_snapshot and self.active_project_root and self.active_component_path:
+            ap_key = str(item.data(0, Qt.ItemDataRole.UserRole) or "")
+            asset_obj = self.active_snapshot.repo_assets.get(ap_key)
+            if asset_obj and asset_obj.versions:
+                latest_b = max(asset_obj.versions, key=lambda v: v.version)
+                if latest_b.primary_file:
+                    latest_repo_file = self.active_project_root / self.active_component_path / latest_b.primary_file
+        derive_actions = self._add_derive_submenu(menu, latest_repo_file)
         act_exp = menu.addAction("Open Asset Folder in Explorer")
         menu.addSeparator()
         act_copy_meta = menu.addAction("Copy Metadata")
@@ -257,7 +302,11 @@ class ContextMenusMixin:
         menu.addSeparator()
         act_del = menu.addAction("Delete Repo Asset…")
         chosen = menu.exec(self.repo_asset_tree.viewport().mapToGlobal(pos))
-        if chosen == act_open_latest:
+        if chosen in derive_actions:
+            if self.repo_asset_tree.currentItem() is not item:
+                self.repo_asset_tree.setCurrentItem(item)
+            self._action_derive_selected(preselected_op_id=derive_actions[chosen])
+        elif chosen == act_open_latest:
             self._on_repo_asset_double_clicked(item, 0)
         elif chosen == act_new_v:
             self._action_ingest_repo_version()
@@ -279,9 +328,32 @@ class ContextMenusMixin:
         ver = int(item.data(0, Qt.ItemDataRole.UserRole))
         menu = QMenu(self)
         act_open = menu.addAction(f"Open v{ver:03d} File")
+        act_ql = menu.addAction("Quick Preview\tSpace")
+        act_ql.setIcon(get_icon("eye", TEXT_SECONDARY, ICON_SM))
+        repo_ver_file: Optional[Path] = None
+        if (
+            self.active_snapshot
+            and self.active_project_root
+            and self.active_component_path
+            and self.selected_repo_asset_path
+        ):
+            asset_obj = self.active_snapshot.repo_assets.get(self.selected_repo_asset_path)
+            if asset_obj:
+                rb = next((v for v in asset_obj.versions if v.version == ver), None)
+                if rb and rb.primary_file:
+                    repo_ver_file = self.active_project_root / self.active_component_path / rb.primary_file
+        derive_actions = self._add_derive_submenu(menu, repo_ver_file)
         act_new_v = menu.addAction("+ Ingest New Version…")
         act_exp = menu.addAction("Open Version Folder in Explorer")
         act_copy = menu.addAction("Copy File Path")
+        act_set_thumb = menu.addAction("Set Custom Thumbnail…")
+        has_r_thumb = bool(
+            self.active_snapshot
+            and self.selected_repo_asset_path
+            and (self.active_snapshot.repo_assets.get(self.selected_repo_asset_path) is not None)
+            and self.active_snapshot.repo_assets[self.selected_repo_asset_path].custom.get("thumbnail")
+        )
+        act_clear_thumb = menu.addAction("Clear Custom Thumbnail") if has_r_thumb else None
         meta_sub = menu.addMenu("Metadata")
         act_copy_meta = meta_sub.addAction("Copy Metadata")
         has_copied = bool(self._read_copied_metadata_payload(check_clipboard=False))
@@ -294,14 +366,24 @@ class ContextMenusMixin:
         chosen = menu.exec(self.repo_version_list.viewport().mapToGlobal(pos))
         if chosen is None:
             return
-        if chosen == act_open:
+        if chosen in derive_actions:
+            if self.repo_version_list.currentItem() is not item:
+                self.repo_version_list.setCurrentItem(item)
+            self._action_derive_selected(preselected_op_id=derive_actions[chosen])
+        elif chosen == act_open:
             self._on_repo_version_double_clicked(item, 0)
+        elif chosen == act_ql:
+            self._action_quick_look()
         elif chosen == act_new_v:
             self._action_ingest_repo_version()
         elif chosen == act_exp:
             self._action_open_in_explorer()
         elif chosen == act_copy:
             self._action_copy_selected_path()
+        elif chosen == act_set_thumb:
+            self._action_set_custom_thumbnail()
+        elif act_clear_thumb is not None and chosen == act_clear_thumb:
+            self._action_clear_custom_thumbnail()
         elif chosen == act_copy_meta:
             self._action_copy_metadata()
         elif chosen == act_paste_meta:
@@ -345,9 +427,30 @@ class ContextMenusMixin:
         data = item.data(0, Qt.ItemDataRole.UserRole)
         menu = QMenu(self)
         act_open = menu.addAction("Open File") if (isinstance(data, tuple) and data[0] == "file") else None
+        act_ql = menu.addAction("Quick Preview\tSpace")
+        act_ql.setIcon(get_icon("eye", TEXT_SECONDARY, ICON_SM))
+        pub_file: Optional[Path] = None
+        pb = None
+        if self.active_snapshot and self.active_project_root and self.active_component_path and isinstance(data, tuple) and len(data) >= 3:
+            pdpath, pver = str(data[1]), int(data[2])
+            if pdpath == "__legacy__":
+                pb = next((v for v in self.active_snapshot.published_versions if v.version == pver), None)
+            else:
+                pd = self.active_snapshot.published_deliverables.get(pdpath)
+                pb = next((v for v in pd.versions if v.version == pver), None) if pd else None
+            if data[0] == "file" and len(data) > 3 and data[3]:
+                pub_file = self.active_project_root / self.active_component_path / str(data[3])
+            elif pb is not None:
+                chosen_rel = pb.primary_file or (pb.files[0].rel_path if pb.files else "")
+                if chosen_rel:
+                    pub_file = self.active_project_root / self.active_component_path / chosen_rel
+        derive_actions = self._add_derive_submenu(menu, pub_file)
         act_add = menu.addAction("+ Attach More Files to Release…")
         act_exp = menu.addAction("Open Release Folder in Explorer")
         act_copy = menu.addAction("Copy Path")
+        act_set_thumb = menu.addAction("Set Custom Thumbnail…")
+        has_p_thumb = bool(pb and pb.custom.get("thumbnail"))
+        act_clear_thumb = menu.addAction("Clear Custom Thumbnail") if has_p_thumb else None
         meta_sub = menu.addMenu("Metadata")
         act_copy_meta = meta_sub.addAction("Copy Metadata")
         has_copied = bool(self._read_copied_metadata_payload(check_clipboard=False))
@@ -360,14 +463,24 @@ class ContextMenusMixin:
         chosen = menu.exec(self.published_version_tree.viewport().mapToGlobal(pos))
         if chosen is None:
             return
-        if act_open is not None and chosen == act_open:
+        if chosen in derive_actions:
+            if self.published_version_tree.currentItem() is not item:
+                self.published_version_tree.setCurrentItem(item)
+            self._action_derive_selected(preselected_op_id=derive_actions[chosen])
+        elif act_open is not None and chosen == act_open:
             self._on_published_item_double_clicked(item, 0)
+        elif chosen == act_ql:
+            self._action_quick_look()
         elif chosen == act_add and isinstance(data, tuple) and len(data) >= 3 and data[1] != "__legacy__":
             self._publish_flow([], default_deliverable=str(data[1]), default_target_version=int(data[2]))
         elif chosen == act_exp:
             self._action_open_in_explorer()
         elif chosen == act_copy:
             self._action_copy_selected_path()
+        elif chosen == act_set_thumb:
+            self._action_set_custom_thumbnail()
+        elif act_clear_thumb is not None and chosen == act_clear_thumb:
+            self._action_clear_custom_thumbnail()
         elif chosen == act_copy_meta:
             self._action_copy_metadata()
         elif chosen == act_paste_meta:

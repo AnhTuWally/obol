@@ -36,6 +36,7 @@ from obol.gui.resolve_dialogs import (
     ResolveRestoreSnapshotDialog,
     confirm_resolve_unlink,
 )
+from obol.gui.send_browser_dialog import DCCSendBrowserDialog
 from obol.gui.tokens import (
     ICON_SM,
     INFO_PALE,
@@ -138,6 +139,9 @@ class DccMixin:
 
         self._cached_dcc_targets = result["targets"]
         self._refresh_dcc_target_ui(refresh_bridges=False)
+        browser = getattr(self, "_send_browser", None)
+        if browser is not None:
+            browser.on_targets_changed(self._cached_dcc_targets)
 
     def _choose_dcc_option(self, title: str, prompt: str, labels: list[str]) -> Optional[int]:
         chosen, ok = QInputDialog.getItem(self, title, prompt, labels, 0, False)
@@ -145,14 +149,23 @@ class DccMixin:
             return None
         return labels.index(chosen)
 
-    def _make_dcc_send_context(self) -> DCCSendContext:
+    def _make_dcc_send_context(self, component_path: Optional[str] = None) -> DCCSendContext:
+        """Send context for the active component, or for `component_path` (e.g. from the Send to DCC browser)."""
+        comp = self.active_component_path if component_path is None else component_path
+        if comp == self.active_component_path:
+            software = self.active_snapshot.software if self.active_snapshot else ""
+        else:
+            try:
+                software = load_component_snapshot(self.active_project_root, comp).software if self.active_project_root else ""
+            except Exception:  # noqa: BLE001 - a broken component should not block sending
+                software = ""
         return DCCSendContext(
             hub=self.hub,
             workspace=self.workspace,
             project_root=self.active_project_root,
             project_name=self.active_project_name,
-            component_path=self.active_component_path,
-            component_software=(self.active_snapshot.software if self.active_snapshot else ""),
+            component_path=comp,
+            component_software=software,
             choose_option=self._choose_dcc_option,
         )
 
@@ -306,16 +319,16 @@ class DccMixin:
         paths = self._selected_sendable_paths()
         has_files = bool(paths)
         can_send = bool(self.active_snapshot is not None and has_files and active is not None)
-        self.dcc_send_btn.setEnabled(can_send)
+        self.dcc_send_btn.setEnabled(can_send or (tab_idx == 0 and self.active_project_root is not None))
 
         if tab_idx == 0:
-            self.dcc_send_btn.setText("Send (Repo/Published)")
-            self.dcc_send_btn.setIcon(get_icon("send", TEXT_SECONDARY, ICON_SM))
+            self.dcc_send_btn.setText("Browse && Send…")
+            self.dcc_send_btn.setIcon(get_icon("search", TEXT_SECONDARY, ICON_SM))
             if self.dcc_send_btn.objectName():
                 self.dcc_send_btn.setObjectName("")
                 repolish(self.dcc_send_btn)
             self.dcc_send_btn.setToolTip(
-                "Switch to Repo Assets or Published tab to send media to a DCC (Ctrl+D)"
+                "Browse all repo assets and published media in the project and send them to a DCC (Ctrl+D)"
             )
         elif active is not None:
             modes = active.target.get_modes()
@@ -409,8 +422,9 @@ class DccMixin:
         paths: list[Path],
         mode_id: Optional[str] = None,
         silent: bool = False,
+        component_path: Optional[str] = None,
     ) -> DCCSendResult:
-        res = self.send_registry.send(target_key, paths, mode_id, self._make_dcc_send_context())
+        res = self.send_registry.send(target_key, paths, mode_id, self._make_dcc_send_context(component_path))
         self._refresh_dcc_target_ui(refresh_bridges=True)
         if res.ok:
             self.show_status_message(f"✓ {res.message}")
@@ -426,6 +440,8 @@ class DccMixin:
     def _action_send_selected_to_active_dcc(self) -> None:
         paths = self._selected_sendable_paths()
         if not paths:
+            # Nothing selected here (or Working tab): open the project-wide browser instead of doing nothing.
+            self._action_open_dcc_send_browser()
             return
         if self._cached_dcc_targets is None:
             self._cached_dcc_targets = self.send_registry.resolve_targets(self._make_dcc_send_context())
@@ -435,6 +451,22 @@ class DccMixin:
             return
         mode_id = str(self.dcc_mode_combo.currentData() or active.default_mode.id)
         self._dispatch_send_to_dcc(active.target.key, paths, mode_id=mode_id)
+
+    def _action_open_dcc_send_browser(self) -> None:
+        """Opens (or raises) the project-wide Send to DCC browser (Ctrl+Shift+D)."""
+        if self.active_project_root is None:
+            self.show_status_message("Open a project to browse media to send")
+            return
+        dlg = getattr(self, "_send_browser", None)
+        if dlg is None:
+            dlg = DCCSendBrowserDialog(self)
+            self._send_browser = dlg
+        dlg.open_and_focus()
+
+    def _notify_send_browser_dirty(self) -> None:
+        dlg = getattr(self, "_send_browser", None)
+        if dlg is not None:
+            dlg.mark_dirty()
 
     def _action_export_from_active_dcc(self) -> None:
         if not self.active_project_root or not self.active_component_path:

@@ -1025,6 +1025,7 @@ function M.exec_render_direct(params)
       reaper.GetSetProjectInfo(0, "RENDER_BOUNDSFLAG", bounds_map[params.bounds], true)
     end
 
+    reaper.Main_OnCommand(40439, 0) -- Item: Set all media online (prevents silent audio items when REAPER is inactive with offlineinact=1)
     reaper.Main_OnCommand(42230, 0) -- File: Render project, using the most recent render settings, auto-close render dialog
   end)
 
@@ -1074,6 +1075,7 @@ function M.exec_open_render_dialog(params)
   end
 
   local ok, err = pcall(function()
+    reaper.Main_OnCommand(40439, 0) -- Item: Set all media online
     reaper.Main_OnCommand(40015, 0) -- File: Render project to disk...
   end)
 

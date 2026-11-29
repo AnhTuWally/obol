@@ -9,14 +9,20 @@ from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import QSize, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QImage
 from PySide6.QtWidgets import (
     QApplication,
+    QFileDialog,
     QMessageBox,
+    QTreeWidget,
     QTreeWidgetItem,
 )
 
+from obol.core.derive import list_operations
+from obol.core.models import VaultStatus
+from obol.core.preview import delete_custom_thumbnail_file, resolve_custom_thumbnail
 from obol.core.storage import (
+    load_component_snapshot,
     save_component_snapshot,
 )
 from obol.gui.components import (
@@ -35,6 +41,14 @@ _repolish = repolish
 
 
 class InspectorMixin:
+    @staticmethod
+    def _format_derived_lineage(custom: dict[str, Any]) -> str:
+        src = str(custom.get("derived_from") or "").strip()
+        if not src:
+            return ""
+        op_lbl = str(custom.get("derived_op_label") or custom.get("derived_op") or "").strip()
+        return f"Derived from {src} ({op_lbl})" if op_lbl else f"Derived from {src}"
+
     def _selected_working_version(self) -> Optional[int]:
         curr = self.working_list.currentItem()
         if curr is None:
@@ -118,6 +132,8 @@ class InspectorMixin:
                 self.working_actions_box.setVisible(False)
                 self.repo_actions_box.setVisible(False)
                 self.published_actions_box.setVisible(False)
+                self.repo_derive_btn.setEnabled(False)
+                self.pub_derive_btn.setEnabled(False)
                 self.reaper_inc_save_btn.setVisible(False)
                 self.reaper_inc_save_btn.setEnabled(False)
                 self.pub_from_working_btn.setEnabled(False)
@@ -128,6 +144,7 @@ class InspectorMixin:
                 self.collect_media_btn.setVisible(False)
                 self.reaper_update_media_btn.setVisible(False)
                 self._update_metadata_save_ui()
+                self._sync_inspector_preview_card()
                 self._refresh_dcc_target_ui(refresh_bridges=False)
                 return
 
@@ -142,6 +159,8 @@ class InspectorMixin:
                 self.working_actions_box.setVisible(False)
                 self.repo_actions_box.setVisible(False)
                 self.published_actions_box.setVisible(False)
+                self.repo_derive_btn.setEnabled(False)
+                self.pub_derive_btn.setEnabled(False)
                 self.reaper_inc_save_btn.setVisible(False)
                 self.reaper_inc_save_btn.setEnabled(False)
                 self.pub_from_working_btn.setEnabled(False)
@@ -152,6 +171,7 @@ class InspectorMixin:
                 self.collect_media_btn.setVisible(False)
                 self.reaper_update_media_btn.setVisible(False)
                 self._update_metadata_save_ui()
+                self._sync_inspector_preview_card()
                 self._refresh_dcc_target_ui(refresh_bridges=False)
                 return
 
@@ -231,11 +251,13 @@ class InspectorMixin:
                     self.insp_lineage_label.setText(f"{cat_count} asset(s) in category")
                     self._clear_inspector_metadata_fields(suggested_keys)
                     self.repo_new_ver_btn.setEnabled(False)
+                    self.repo_derive_btn.setEnabled(False)
                     self.launch_btn.setEnabled(False)
                     self.launch_btn.setText("Select an asset version")
                     self.delete_selected_btn.setEnabled(False)
                     self.delete_selected_btn.setText("Delete Selected…")
                     self._update_metadata_save_ui()
+                    self._sync_inspector_preview_card()
                     self._refresh_dcc_target_ui(refresh_bridges=False)
                     return
 
@@ -249,6 +271,7 @@ class InspectorMixin:
                     self.insp_lineage_label.setText("Select or drop an asset to inspect provenance & credits")
                     self._clear_inspector_metadata_fields(suggested_keys)
                     self.repo_new_ver_btn.setEnabled(False)
+                    self.repo_derive_btn.setEnabled(False)
                     self.launch_btn.setEnabled(bool(latest_w))
                     self.launch_btn.setText(f"Open Latest Working (v{latest_w:03d})" if latest_w else "Launch Working File")
                     self.delete_selected_btn.setEnabled(False)
@@ -272,10 +295,21 @@ class InspectorMixin:
                     self.repo_new_ver_btn.setEnabled(True)
                     if bundle is not None:
                         self.selected_item_label.setText(f"repo/{asset.asset_path}/{bundle.version_label}/")
-                        self.insp_lineage_label.setText(f"Used in working: {used_txt}")
+                        derived_txt = self._format_derived_lineage(bundle.custom) or self._format_derived_lineage(asset.custom)
+                        lineage_parts = [f"Used in working: {used_txt}"]
+                        if derived_txt:
+                            lineage_parts.append(derived_txt)
+                        self.insp_lineage_label.setText("  •  ".join(lineage_parts))
                         self.insp_comment_edit.setText(bundle.comment)
                         self.launch_btn.setEnabled(True)
                         self.launch_btn.setText(f"Open {bundle.version_label} File")
+                        can_derive = bool(bundle.primary_file and list_operations(Path(bundle.primary_file).suffix))
+                        self.repo_derive_btn.setEnabled(can_derive)
+                        self.repo_derive_btn.setToolTip(
+                            "Convert or extract a new representation from the selected file (Ctrl+Shift+T)"
+                            if can_derive
+                            else "No built-in conversion operations available for this file type"
+                        )
                         self.delete_selected_btn.setEnabled(True)
                         self.delete_selected_btn.setText(f"Delete {asset.name} {bundle.version_label}…")
                     else:
@@ -284,6 +318,8 @@ class InspectorMixin:
                         self.insp_comment_edit.clear()
                         self.launch_btn.setEnabled(bool(latest_w))
                         self.launch_btn.setText(f"Open Latest Working (v{latest_w:03d})" if latest_w else "Launch Working File")
+                        self.repo_derive_btn.setEnabled(False)
+                        self.repo_derive_btn.setToolTip("Select a repo asset version to convert/derive")
                         self.delete_selected_btn.setEnabled(True)
                         self.delete_selected_btn.setText(f"Delete Asset '{asset.name}'…")
                     self.save_meta_btn.setEnabled(True)
@@ -302,11 +338,13 @@ class InspectorMixin:
                     self.insp_lineage_label.setText(f"{cat_count} deliverable(s) in category")
                     self._clear_inspector_metadata_fields(suggested_keys)
                     self.pub_attach_btn.setEnabled(False)
+                    self.pub_derive_btn.setEnabled(False)
                     self.launch_btn.setEnabled(False)
                     self.launch_btn.setText("Select a release to open")
                     self.delete_selected_btn.setEnabled(False)
                     self.delete_selected_btn.setText("Delete Selected…")
                     self._update_metadata_save_ui()
+                    self._sync_inspector_preview_card()
                     self._refresh_dcc_target_ui(refresh_bridges=False)
                     return
 
@@ -328,6 +366,7 @@ class InspectorMixin:
                         self.delete_selected_btn.setText("Delete Selected…")
                     self._clear_inspector_metadata_fields(suggested_keys)
                     self.pub_attach_btn.setEnabled(False)
+                    self.pub_derive_btn.setEnabled(False)
                     self.launch_btn.setEnabled(bool(latest_w))
                     self.launch_btn.setText(f"Open Latest Working (v{latest_w:03d})" if latest_w else "Launch Working File")
                 else:
@@ -342,22 +381,38 @@ class InspectorMixin:
                         self._insp_target_ctx = None
                         self._clear_inspector_metadata_fields(suggested_keys)
                         self.pub_attach_btn.setEnabled(False)
+                        self.pub_derive_btn.setEnabled(False)
                         self.delete_selected_btn.setEnabled(False)
                     else:
                         self._insp_target_ctx = (2, self.active_project_root, self.active_component_path, dpath, ver)
                         src_w = f"Source: working/v{bundle.source_working_version:03d}" if bundle.source_working_version else "Source: unspecified"
+                        derived_txt = self._format_derived_lineage(bundle.custom)
                         if kind == "file" and rel_path:
                             tf = next((f for f in bundle.files if f.rel_path == rel_path), None)
                             sha_short = tf.sha256[:12] if tf and tf.sha256 else "n/a"
                             self.selected_item_label.setText(f"{rel_path}")
-                            self.insp_lineage_label.setText(f"{src_w}  •  sha256:{sha_short}…")
+                            lineage_parts = [src_w, f"sha256:{sha_short}…"]
+                            if derived_txt:
+                                lineage_parts.append(derived_txt)
+                            self.insp_lineage_label.setText("  •  ".join(lineage_parts))
                             self.launch_btn.setEnabled(True)
                             self.launch_btn.setText("Open Published File")
                         else:
                             self.selected_item_label.setText(f"{bundle.folder_rel}/ ({len(bundle.files)} files)")
-                            self.insp_lineage_label.setText(f"{src_w}  •  {_format_timestamp(bundle.created_at)}")
+                            lineage_parts = [src_w, _format_timestamp(bundle.created_at)]
+                            if derived_txt:
+                                lineage_parts.append(derived_txt)
+                            self.insp_lineage_label.setText("  •  ".join(lineage_parts))
                             self.launch_btn.setEnabled(bool(bundle.files))
                             self.launch_btn.setText(f"Open {bundle.version_label} Primary File")
+                        chosen_rel = rel_path if (kind == "file" and rel_path) else (bundle.primary_file or (bundle.files[0].rel_path if bundle.files else ""))
+                        can_derive = bool(chosen_rel and list_operations(Path(chosen_rel).suffix))
+                        self.pub_derive_btn.setEnabled(can_derive)
+                        self.pub_derive_btn.setToolTip(
+                            "Convert or extract a new representation from the selected file (Ctrl+Shift+T)"
+                            if can_derive
+                            else "No built-in conversion operations available for this file type"
+                        )
                         self.insp_tags_edit.setText(", ".join(bundle.tags))
                         self.insp_comment_edit.setText(bundle.comment)
                         self.insp_custom_meta.set_data(bundle.custom, suggested_keys=suggested_keys)
@@ -372,7 +427,269 @@ class InspectorMixin:
             self._update_metadata_save_ui()
             self._refresh_launch_btn_icon()
 
+        self._sync_inspector_preview_card()
         self._refresh_dcc_target_ui(refresh_bridges=False)
+
+    def _is_vault_remote_only(self, abs_path: Path) -> bool:
+        return (not abs_path.is_file()) and self.hub.get_vault_status() != VaultStatus.DISABLED
+
+    def _preview_target_for_inspector(self) -> Optional[dict[str, Any]]:
+        """Resolves preview info for the currently selected Working / Repo / Published item."""
+        if self._selected_group_prefix or self._selected_repo_category or self._selected_deliv_category:
+            return None
+        snap = self.active_snapshot
+        if snap is None or not self.active_project_root or not self.active_component_path:
+            return None
+        comp_dir = self.active_project_root / self.active_component_path
+        tab_idx = self.triad_tabs.currentIndex()
+
+        if tab_idx == 0:
+            ver = self._selected_working_version()
+            bundle = next((v for v in snap.working_versions if v.version == ver), None) if ver is not None else None
+            if bundle is None or not bundle.primary_file:
+                return None
+            abs_path = comp_dir / bundle.primary_file
+            thumb_rel = str(bundle.custom.get("thumbnail") or "")
+            custom_thumb = resolve_custom_thumbnail(self.active_project_root, self.active_component_path, thumb_rel)
+            extra = ""
+            if snap.software == "resolve":
+                rproj = str(bundle.custom.get("resolve_project") or "")
+                rtimeline = str(bundle.custom.get("resolve_timeline") or "")
+                extra = " · ".join(p for p in (rproj, rtimeline) if p)
+            return {
+                "path": abs_path,
+                "custom_thumb": custom_thumb,
+                "title": f"{bundle.version_label} · {abs_path.name}",
+                "file_count": max(1, len(bundle.files)),
+                "is_remote": self._is_vault_remote_only(abs_path),
+                "extra_summary": extra,
+                "can_customize": True,
+                "note": bundle.comment,
+                "kind_tag": "working",
+                "thumb_id": f"w_v{bundle.version:03d}",
+                "custom_dict": dict(bundle.custom),
+                "target_key": bundle.version,
+            }
+
+        if tab_idx == 1:
+            asset = snap.repo_assets.get(self.selected_repo_asset_path) if self.selected_repo_asset_path else None
+            ver = self._selected_repo_version()
+            if asset is None or ver is None:
+                return None
+            bundle = next((v for v in asset.versions if v.version == ver), None)
+            if bundle is None or not bundle.primary_file:
+                return None
+            abs_path = comp_dir / bundle.primary_file
+            thumb_rel = str(asset.custom.get("thumbnail") or "")
+            custom_thumb = resolve_custom_thumbnail(self.active_project_root, self.active_component_path, thumb_rel)
+            return {
+                "path": abs_path,
+                "custom_thumb": custom_thumb,
+                "title": f"{asset.name} {bundle.version_label} · {abs_path.name}",
+                "file_count": max(1, len(bundle.files)),
+                "is_remote": self._is_vault_remote_only(abs_path),
+                "extra_summary": "",
+                "can_customize": True,
+                "note": bundle.comment,
+                "kind_tag": "repo",
+                "thumb_id": f"r_{asset.asset_path.replace('/', '_')}",
+                "custom_dict": dict(asset.custom),
+                "target_key": asset.asset_path,
+            }
+
+        target = self._selected_published_target()
+        if target is None:
+            return None
+        kind, dpath, ver, rel_path = target
+        if dpath == "__legacy__":
+            bundle = next((v for v in snap.published_versions if v.version == ver), None)
+        else:
+            deliv = snap.published_deliverables.get(dpath)
+            bundle = next((v for v in deliv.versions if v.version == ver), None) if deliv else None
+        if bundle is None:
+            return None
+        chosen_rel = rel_path if (kind == "file" and rel_path) else (bundle.primary_file or (bundle.files[0].rel_path if bundle.files else ""))
+        if not chosen_rel:
+            return None
+        abs_path = comp_dir / chosen_rel
+        thumb_rel = str(bundle.custom.get("thumbnail") or "")
+        custom_thumb = resolve_custom_thumbnail(self.active_project_root, self.active_component_path, thumb_rel)
+        dslug = dpath.replace("/", "_")
+        return {
+            "path": abs_path,
+            "custom_thumb": custom_thumb,
+            "title": f"{dpath} {bundle.version_label} · {abs_path.name}",
+            "file_count": 1 if kind == "file" else max(1, len(bundle.files)),
+            "is_remote": self._is_vault_remote_only(abs_path),
+            "extra_summary": "",
+            "can_customize": True,
+            "note": bundle.comment,
+            "kind_tag": "published",
+            "thumb_id": f"p_{dslug}_v{bundle.version:03d}",
+            "custom_dict": dict(bundle.custom),
+            "target_key": (dpath, bundle.version),
+        }
+
+    def _sync_inspector_preview_card(self) -> None:
+        if not hasattr(self, "inspector_preview_card"):
+            return
+        info = self._preview_target_for_inspector()
+        if info is None:
+            self.inspector_preview_card.set_target(None)
+            return
+        self.inspector_preview_card.set_target(
+            info["path"],
+            custom_thumb_path=info["custom_thumb"],
+            title=info["title"],
+            file_count=info["file_count"],
+            is_remote_only=info["is_remote"],
+            extra_summary=info["extra_summary"],
+            can_customize=info["can_customize"],
+        )
+
+    def _action_set_custom_thumbnail(self, source: object = None) -> None:
+        info = self._preview_target_for_inspector()
+        if info is None or not self.active_project_root or not self.active_component_path:
+            return
+        src: object = source
+        if src is None:
+            chosen, _ = QFileDialog.getOpenFileName(
+                self,
+                "Choose Custom Thumbnail Image",
+                str(self.active_project_root),
+                "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff);;All Files (*)",
+            )
+            if not chosen:
+                return
+            src = Path(chosen)
+        if not isinstance(src, (Path, QImage)):
+            return
+        rel_thumb = self.thumbnail_service.save_custom_thumbnail_image(
+            self.active_project_root,
+            self.active_component_path,
+            info["thumb_id"],
+            src,
+        )
+        if not rel_thumb:
+            self.show_status_message("⚠ Could not load image for custom thumbnail", level="warning")
+            return
+        self._persist_custom_thumbnail_rel(info, rel_thumb)
+        self.thumbnail_service.invalidate_path(info["path"])
+        self.active_snapshot = load_component_snapshot(self.active_project_root, self.active_component_path)
+        self._sync_inspector_preview_card()
+        if hasattr(self, "_refresh_inline_thumbnails_for_active_component"):
+            self._refresh_inline_thumbnails_for_active_component()
+        self.show_status_message("✓ Saved custom thumbnail (synced inside .obol/)")
+
+    def _action_clear_custom_thumbnail(self) -> None:
+        info = self._preview_target_for_inspector()
+        if info is None or not self.active_project_root or not self.active_component_path:
+            return
+        old_rel = str(info["custom_dict"].get("thumbnail") or "")
+        if not old_rel:
+            return
+        delete_custom_thumbnail_file(self.active_project_root, self.active_component_path, old_rel)
+        self._persist_custom_thumbnail_rel(info, "")
+        self.thumbnail_service.invalidate_path(info["path"])
+        self.active_snapshot = load_component_snapshot(self.active_project_root, self.active_component_path)
+        self._sync_inspector_preview_card()
+        if hasattr(self, "_refresh_inline_thumbnails_for_active_component"):
+            self._refresh_inline_thumbnails_for_active_component()
+        self.show_status_message("✓ Cleared custom thumbnail")
+
+    def _persist_custom_thumbnail_rel(self, info: dict[str, Any], rel_thumb: str) -> None:
+        assert self.active_project_root is not None
+        custom_out = dict(info["custom_dict"])
+        if rel_thumb:
+            custom_out["thumbnail"] = rel_thumb
+        else:
+            custom_out.pop("thumbnail", None)
+        kind_tag = info["kind_tag"]
+        if kind_tag == "working":
+            self.workspace.update_working_metadata(
+                project_root=self.active_project_root,
+                component_path=self.active_component_path,
+                version=int(info["target_key"]),
+                custom=custom_out,
+                replace_custom=True,
+            )
+        elif kind_tag == "repo":
+            self.workspace.update_repo_metadata(
+                project_root=self.active_project_root,
+                component_path=self.active_component_path,
+                asset_path=str(info["target_key"]),
+                custom=custom_out,
+                replace_custom=True,
+            )
+        else:
+            dpath, ver = info["target_key"]
+            self.workspace.update_published_metadata(
+                project_root=self.active_project_root,
+                component_path=self.active_component_path,
+                deliverable_name=str(dpath),
+                version=int(ver),
+                custom=custom_out,
+                replace_custom=True,
+            )
+
+    def _active_triad_tree_widget(self) -> Optional[QTreeWidget]:
+        tab_idx = self.triad_tabs.currentIndex()
+        if tab_idx == 0:
+            return self.working_list
+        if tab_idx == 1:
+            fw = self.focusWidget()
+            if fw is self.repo_asset_tree:
+                return self.repo_asset_tree
+            return self.repo_version_list
+        fw = self.focusWidget()
+        if fw is self.published_deliverable_tree:
+            return self.published_deliverable_tree
+        return self.published_version_tree
+
+    def _action_quick_look(self) -> None:
+        info = self._preview_target_for_inspector()
+        if info is None:
+            return
+        from obol.gui.preview_widgets import QuickLookDialog
+
+        dlg = getattr(self, "_quick_look_dlg", None)
+        if dlg is None:
+            dlg = QuickLookDialog(self.thumbnail_service, parent=self)
+            dlg.stepRequested.connect(self._step_quick_look)
+            self._quick_look_dlg = dlg
+        dlg.show_target(
+            info["path"],
+            custom_thumb_path=info["custom_thumb"],
+            title=info["title"],
+            is_remote_only=info["is_remote"],
+            note=info["note"],
+        )
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _step_quick_look(self, delta: int) -> None:
+        tree = self._active_triad_tree_widget()
+        if tree is None:
+            return
+        curr = tree.currentItem()
+        if curr is None:
+            return
+        nxt = tree.itemBelow(curr) if delta > 0 else tree.itemAbove(curr)
+        while nxt is not None and nxt.isHidden():
+            nxt = tree.itemBelow(nxt) if delta > 0 else tree.itemAbove(nxt)
+        if nxt is not None:
+            tree.setCurrentItem(nxt)
+            info = self._preview_target_for_inspector()
+            dlg = getattr(self, "_quick_look_dlg", None)
+            if info is not None and dlg is not None and dlg.isVisible():
+                dlg.show_target(
+                    info["path"],
+                    custom_thumb_path=info["custom_thumb"],
+                    title=info["title"],
+                    is_remote_only=info["is_remote"],
+                    note=info["note"],
+                )
 
     def _launch_target_for_inspector(self) -> tuple[Optional[Any], Optional[Path]]:
         """Mirrors _action_primary_open: returns (SoftwareProfile, file) the Launch button would open."""
@@ -833,7 +1150,10 @@ class InspectorMixin:
                 custom_val = merged_custom
                 replace_custom = False
             else:
-                custom_val = p_custom
+                custom_val = dict(p_custom)
+                for preserved_key in ("thumbnail", "derived_from_sha256", "derived_op_label"):
+                    if preserved_key in asset.custom:
+                        custom_val[preserved_key] = asset.custom[preserved_key]
                 replace_custom = True
 
             self.workspace.update_repo_metadata(
@@ -895,8 +1215,9 @@ class InspectorMixin:
                     if t not in tags:
                         tags.append(t)
             custom_out = dict(bundle.custom) if merge else {}
-            if "seed_template" in bundle.custom:
-                custom_out["seed_template"] = bundle.custom["seed_template"]
+            for preserved_key in ("seed_template", "thumbnail"):
+                if preserved_key in bundle.custom:
+                    custom_out[preserved_key] = bundle.custom[preserved_key]
             custom_out.update(p_custom)
             comment_out = bundle.comment if (merge and bundle.comment) else (p_comment or bundle.comment)
             self.workspace.update_working_metadata(
@@ -927,6 +1248,9 @@ class InspectorMixin:
                 if t not in tags:
                     tags.append(t)
         custom_out = dict(bundle.custom) if merge else {}
+        for preserved_key in ("thumbnail", "derived_from_sha256", "derived_op_label"):
+            if preserved_key in bundle.custom:
+                custom_out[preserved_key] = bundle.custom[preserved_key]
         custom_out.update(p_custom)
         comment_out = bundle.comment if (merge and bundle.comment) else (p_comment or bundle.comment)
         self.workspace.update_published_metadata(

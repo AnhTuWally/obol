@@ -8,31 +8,36 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, Sequence
 
-from PySide6.QtCore import QObject, QThread, Qt, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QDesktopServices
+from PySide6.QtCore import QObject, QPoint, QSize, QThread, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QAction, QDesktopServices, QFont, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 from shiboken6 import isValid as _qt_is_valid
 
+from obol.core.preview import resolve_custom_thumbnail
 from obol.gui.icons import get_icon
 from obol.gui.theme import apply_studio_dark_theme
-from obol.gui.tokens import ICON_SM, TEXT_MUTED
+from obol.gui.tokens import ICON_SM, TEXT_MUTED, TEXT_SECONDARY
 
 _ACTIVE_BUSY_WORKERS: list[tuple[QThread, QObject]] = []
 _QUIT_HOOKED_APP_IDS: set[int] = set()
@@ -445,15 +450,38 @@ def attach_search_icon(line_edit: QLineEdit) -> QAction:
 
 
 class DCCAssetBrowserWidget(QWidget):
-    """Shared importable-asset filter bar and multi-column tree for DCC import dialogs."""
+    """Shared importable-asset filter bar, multi-column tree, and live preview pane for DCC import dialogs."""
 
     def __init__(
         self,
         parent: Optional[QWidget] = None,
         *,
         search_placeholder: str = "Filter assets…",
+        hub: Optional[Any] = None,
+        thumbnail_service: Optional[Any] = None,
     ) -> None:
         super().__init__(parent)
+        self._hub = hub if hub is not None else getattr(parent, "hub", None)
+        self._last_project_root: Optional[Path] = None
+        self._inline_thumb_items: dict[str, list[QTreeWidgetItem]] = {}
+        self._quick_look_dlg: Optional[Any] = None
+        self._owns_thumb_service = False
+
+        svc = thumbnail_service
+        if svc is None and parent is not None:
+            svc = getattr(parent, "thumbnail_service", None)
+            if svc is None:
+                win = parent.window()
+                svc = getattr(win, "thumbnail_service", None) if win is not None else None
+        if svc is None and self._hub is not None:
+            from obol.gui.thumbnail_service import ThumbnailService
+
+            svc = ThumbnailService(self._hub, parent=self)
+            self._owns_thumb_service = True
+        self._thumbnail_service = svc
+        if self._thumbnail_service is not None:
+            self._thumbnail_service.previewReady.connect(self._on_inline_thumb_ready)
+
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(6)
@@ -478,7 +506,24 @@ class DCCAssetBrowserWidget(QWidget):
         self.search_edit.setClearButtonEnabled(True)
         attach_search_icon(self.search_edit)
         filter_row.addWidget(self.search_edit, 1)
+
+        hub_cfg = getattr(self._hub, "config", None)
+        thumbs_default = bool(getattr(hub_cfg, "show_inline_thumbnails", True))
+        self.thumbs_check = QCheckBox("Thumbs")
+        self.thumbs_check.setChecked(thumbs_default)
+        self.thumbs_check.setToolTip("Show inline thumbnails for media that have one")
+        self.thumbs_check.toggled.connect(self._on_thumbs_toggled)
+        filter_row.addWidget(self.thumbs_check)
+
+        self.preview_pane_check = QCheckBox("Preview")
+        self.preview_pane_check.setChecked(True)
+        self.preview_pane_check.setToolTip("Show live side preview pane")
+        self.preview_pane_check.toggled.connect(self._on_preview_pane_toggled)
+        filter_row.addWidget(self.preview_pane_check)
         root.addLayout(filter_row)
+
+        self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.content_splitter.setHandleWidth(6)
 
         self.asset_tree = QTreeWidget()
         self.asset_tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -490,7 +535,342 @@ class DCCAssetBrowserWidget(QWidget):
         self.asset_tree.header().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.asset_tree.header().setSectionResizeMode(4, QHeaderView.ResizeMode.Interactive)
         self.asset_tree.setColumnWidth(4, 180)
-        root.addWidget(self.asset_tree, 1)
+        self.asset_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.asset_tree.customContextMenuRequested.connect(self._ctx_asset_tree)
+        self.asset_tree.currentItemChanged.connect(lambda _c, _p: self._sync_preview_pane())
+        self.asset_tree.itemSelectionChanged.connect(self._sync_preview_pane)
+
+        sc_ql = QShortcut(QKeySequence(Qt.Key.Key_Space), self.asset_tree, activated=self._action_quick_look)
+        sc_ql.setContext(Qt.ShortcutContext.WidgetShortcut)
+
+        self.preview_pane = QFrame(self.content_splitter)
+        self.preview_pane.setObjectName("PanelCard")
+        self.preview_pane.setMinimumWidth(240)
+        self.preview_pane.setMaximumWidth(380)
+        pv_lay = QVBoxLayout(self.preview_pane)
+        pv_lay.setContentsMargins(10, 10, 10, 10)
+        pv_lay.setSpacing(6)
+
+        pv_hdr = QHBoxLayout()
+        pv_hdr.setSpacing(6)
+        self.preview_badge = QLabel("Preview")
+        self.preview_badge.setObjectName("ContextBadge")
+        pv_hdr.addWidget(self.preview_badge)
+        pv_hdr.addStretch(1)
+        pv_lay.addLayout(pv_hdr)
+
+        self.preview_title_label = QLabel("No media selected")
+        pv_tfont = QFont(self.font())
+        pv_tfont.setBold(True)
+        pv_tfont.setPointSize(max(10, pv_tfont.pointSize() + 1))
+        self.preview_title_label.setFont(pv_tfont)
+        self.preview_title_label.setWordWrap(True)
+        pv_lay.addWidget(self.preview_title_label)
+
+        self.preview_subtitle_label = QLabel("")
+        self.preview_subtitle_label.setObjectName("MutedText")
+        self.preview_subtitle_label.setWordWrap(True)
+        pv_lay.addWidget(self.preview_subtitle_label)
+
+        self.preview_card: Optional[Any] = None
+        if self._thumbnail_service is not None:
+            from obol.gui.preview_widgets import InspectorPreviewCard
+
+            self.preview_card = InspectorPreviewCard(self._thumbnail_service, parent=self.preview_pane)
+            self.preview_card.quickLookRequested.connect(self._action_quick_look)
+            self.preview_card.hide()
+            pv_lay.addWidget(self.preview_card)
+
+        self.preview_empty_label = QLabel("Select a file to preview\nPress Space for full Quick Preview")
+        self.preview_empty_label.setObjectName("MutedText")
+        self.preview_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_empty_label.setWordWrap(True)
+        pv_lay.addWidget(self.preview_empty_label, 1)
+
+        self.preview_details_label = QLabel("")
+        self.preview_details_label.setObjectName("MutedText")
+        self.preview_details_label.setWordWrap(True)
+        self.preview_details_label.hide()
+        pv_lay.addWidget(self.preview_details_label)
+
+        pv_lay.addStretch(1)
+
+        pv_actions = QHBoxLayout()
+        pv_actions.setSpacing(6)
+        self.preview_ql_btn = QPushButton("Quick Preview (Space)")
+        self.preview_ql_btn.setObjectName("SubtleToolButton")
+        self.preview_ql_btn.setIcon(get_icon("eye", TEXT_SECONDARY, ICON_SM))
+        self.preview_ql_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.preview_ql_btn.setEnabled(False)
+        self.preview_ql_btn.clicked.connect(self._action_quick_look)
+        pv_actions.addWidget(self.preview_ql_btn, 1)
+
+        self.preview_folder_btn = QPushButton("Folder")
+        self.preview_folder_btn.setObjectName("SubtleToolButton")
+        self.preview_folder_btn.setIcon(get_icon("folder", TEXT_SECONDARY, ICON_SM))
+        self.preview_folder_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.preview_folder_btn.setEnabled(False)
+        self.preview_folder_btn.clicked.connect(self._action_open_selected_folder)
+        pv_actions.addWidget(self.preview_folder_btn)
+        pv_lay.addLayout(pv_actions)
+
+        self.content_splitter.addWidget(self.asset_tree)
+        self.content_splitter.addWidget(self.preview_pane)
+        self.content_splitter.setStretchFactor(0, 1)
+        self.content_splitter.setStretchFactor(1, 0)
+        self.content_splitter.setSizes([620, 300])
+        root.addWidget(self.content_splitter, 1)
+
+    def _resolve_entry_custom_thumb(self, entry: dict[str, Any], proot: Optional[Path]) -> Optional[Path]:
+        if proot is None:
+            return None
+        thumb_rel = str(entry.get("thumbnail") or "")
+        comp = str(entry.get("component") or "")
+        if not thumb_rel or not comp:
+            return None
+        return resolve_custom_thumbnail(proot, comp, thumb_rel)
+
+    def refresh_row_thumbnails(self, project_root: Optional[Path] = None) -> None:
+        """Populates inline thumbnails on rows that actually have a visual thumbnail."""
+        if project_root is not None:
+            self._last_project_root = project_root
+        proot = self._last_project_root
+        self._inline_thumb_items.clear()
+        show_thumbs = self.thumbs_check.isChecked() and self._thumbnail_service is not None
+        self.asset_tree.setIconSize(QSize(32, 20) if show_thumbs else QSize(16, 16))
+
+        for i in range(self.asset_tree.topLevelItemCount()):
+            item = self.asset_tree.topLevelItem(i)
+            if item is None:
+                continue
+            if not show_thumbs:
+                item.setIcon(0, QIcon())
+                continue
+            entry = item.data(0, Qt.ItemDataRole.UserRole)
+            if not isinstance(entry, dict) or not entry.get("file_path"):
+                item.setIcon(0, QIcon())
+                continue
+            fpath = Path(str(entry["file_path"]))
+            custom_thumb = self._resolve_entry_custom_thumb(entry, proot)
+            req_key, hit = self._thumbnail_service.request_preview(
+                fpath,
+                bucket="row",
+                target_size=(64, 40),
+                custom_thumb_path=custom_thumb,
+                is_remote_only=not bool(entry.get("exists", True)),
+            )
+            if hit is not None:
+                pix, _meta = hit
+                if pix is not None and not pix.isNull():
+                    item.setIcon(0, QIcon(pix))
+                else:
+                    item.setIcon(0, QIcon())
+            else:
+                item.setIcon(0, QIcon())
+                self._inline_thumb_items.setdefault(req_key, []).append(item)
+
+        self._sync_preview_pane()
+
+    def _on_thumbs_toggled(self, checked: bool) -> None:
+        if self._hub is not None and hasattr(self._hub, "config"):
+            self._hub.config.show_inline_thumbnails = bool(checked)
+            self._hub.save_config()
+        self.refresh_row_thumbnails()
+
+    def _on_preview_pane_toggled(self, checked: bool) -> None:
+        self.preview_pane.setVisible(bool(checked))
+        if not checked:
+            if self.preview_card is not None:
+                self.preview_card.stop_playback()
+        else:
+            self._sync_preview_pane()
+
+    def _on_inline_thumb_ready(self, req_key: str, pix: object, _meta: object) -> None:
+        items = self._inline_thumb_items.pop(req_key, [])
+        if not items or not self.thumbs_check.isChecked():
+            return
+        if not isinstance(pix, QPixmap) or pix.isNull():
+            return
+        icon = QIcon(pix)
+        for item in items:
+            if _qt_is_valid(item) and item.treeWidget() is self.asset_tree:
+                item.setIcon(0, icon)
+
+    def _preview_info_for_item(self, item: Optional[QTreeWidgetItem]) -> Optional[dict[str, Any]]:
+        if item is None:
+            return None
+        entry = item.data(0, Qt.ItemDataRole.UserRole)
+        if not isinstance(entry, dict) or not entry.get("file_path"):
+            return None
+        fpath = Path(str(entry["file_path"]))
+        proot = self._last_project_root
+        if proot is None and self.project_combo.currentData():
+            proot = Path(str(self.project_combo.currentData()))
+        custom_thumb = self._resolve_entry_custom_thumb(entry, proot)
+        scope = str(entry.get("scope") or "")
+        badge = "Published" if scope == "published" else ("Repo Asset" if scope == "repo" else "Media")
+        comp = str(entry.get("component") or "")
+        ver_lbl = str(entry.get("version_label") or "")
+        asset_key = str(entry.get("asset_key") or "")
+        sub_parts = [p for p in (comp, asset_key, ver_lbl) if p]
+        return {
+            "path": fpath,
+            "custom_thumb": custom_thumb,
+            "badge": badge,
+            "title": str(entry.get("file_name") or fpath.name),
+            "subtitle": "  •  ".join(sub_parts),
+            "note": str(entry.get("note") or ""),
+            "tags": [str(t) for t in (entry.get("tags") or []) if str(t).strip()],
+            "author": str(entry.get("author") or ""),
+            "license": str(entry.get("license") or ""),
+            "is_remote": not bool(entry.get("exists", True)),
+        }
+
+    def _active_preview_item(self) -> Optional[QTreeWidgetItem]:
+        curr = self.asset_tree.currentItem()
+        if curr is not None and self._preview_info_for_item(curr) is not None:
+            return curr
+        for it in self.asset_tree.selectedItems():
+            if self._preview_info_for_item(it) is not None:
+                return it
+        return curr
+
+    def _sync_preview_pane(self) -> None:
+        if not self.preview_pane_check.isChecked():
+            return
+        info = self._preview_info_for_item(self._active_preview_item())
+        if info is None:
+            self.preview_badge.setText("Preview")
+            self.preview_title_label.setText("No media selected")
+            self.preview_subtitle_label.setText("")
+            self.preview_details_label.hide()
+            self.preview_empty_label.show()
+            self.preview_ql_btn.setEnabled(False)
+            self.preview_folder_btn.setEnabled(False)
+            if self.preview_card is not None:
+                self.preview_card.set_target(None)
+            return
+
+        self.preview_empty_label.hide()
+        self.preview_badge.setText(info["badge"])
+        self.preview_title_label.setText(info["title"])
+        self.preview_subtitle_label.setText(info["subtitle"])
+
+        detail_parts: list[str] = []
+        if info["note"]:
+            detail_parts.append(f"Note: {info['note']}")
+        if info["tags"]:
+            detail_parts.append(f"Tags: {', '.join(info['tags'])}")
+        credit = " · ".join(p for p in (info["author"], info["license"]) if p)
+        if credit:
+            detail_parts.append(f"Credit: {credit}")
+        if detail_parts:
+            self.preview_details_label.setText("\n".join(detail_parts))
+            self.preview_details_label.show()
+        else:
+            self.preview_details_label.hide()
+
+        self.preview_ql_btn.setEnabled(self._thumbnail_service is not None)
+        self.preview_folder_btn.setEnabled(info["path"].parent.exists())
+        if self.preview_card is not None:
+            self.preview_card.set_target(
+                info["path"],
+                custom_thumb_path=info["custom_thumb"],
+                title=info["title"],
+                file_count=1,
+                is_remote_only=info["is_remote"],
+                can_customize=False,
+            )
+
+    def _action_open_selected_folder(self) -> None:
+        info = self._preview_info_for_item(self._active_preview_item())
+        if info is not None:
+            open_folder_in_os(info["path"].parent)
+
+    def _ctx_asset_tree(self, pos: QPoint) -> None:
+        item = self.asset_tree.itemAt(pos)
+        if item is None:
+            return
+        info = self._preview_info_for_item(item)
+        if info is None:
+            return
+        menu = QMenu(self)
+        act_ql = menu.addAction("Quick Preview\tSpace")
+        act_ql.setIcon(get_icon("eye", TEXT_SECONDARY, ICON_SM))
+        act_ql.setEnabled(self._thumbnail_service is not None)
+        act_folder = menu.addAction("Open Folder in Explorer")
+        act_copy = menu.addAction("Copy File Path")
+        chosen = menu.exec(self.asset_tree.viewport().mapToGlobal(pos))
+        if chosen == act_ql:
+            self._action_quick_look()
+        elif chosen == act_folder:
+            open_folder_in_os(info["path"].parent)
+        elif chosen == act_copy:
+            cb = QApplication.clipboard()
+            if cb is not None:
+                cb.setText(str(info["path"]))
+
+    def _action_quick_look(self) -> None:
+        if self._thumbnail_service is None:
+            return
+        info = self._preview_info_for_item(self._active_preview_item())
+        if info is None:
+            return
+        from obol.gui.preview_widgets import QuickLookDialog
+
+        if self._quick_look_dlg is None:
+            self._quick_look_dlg = QuickLookDialog(self._thumbnail_service, parent=self)
+            self._quick_look_dlg.stepRequested.connect(self._step_quick_look)
+        self._quick_look_dlg.show_target(
+            info["path"],
+            custom_thumb_path=info["custom_thumb"],
+            title=info["title"],
+            is_remote_only=info["is_remote"],
+            note=info["note"],
+        )
+        self._quick_look_dlg.show()
+        self._quick_look_dlg.raise_()
+        self._quick_look_dlg.activateWindow()
+
+    def _step_quick_look(self, delta: int) -> None:
+        curr = self.asset_tree.currentItem()
+        if curr is None:
+            return
+        nxt = self.asset_tree.itemBelow(curr) if delta > 0 else self.asset_tree.itemAbove(curr)
+        while nxt is not None:
+            info = self._preview_info_for_item(nxt)
+            if info is not None and not nxt.isHidden():
+                self.asset_tree.setCurrentItem(nxt)
+                if self._quick_look_dlg is not None and self._quick_look_dlg.isVisible():
+                    self._quick_look_dlg.show_target(
+                        info["path"],
+                        custom_thumb_path=info["custom_thumb"],
+                        title=info["title"],
+                        is_remote_only=info["is_remote"],
+                        note=info["note"],
+                    )
+                return
+            nxt = self.asset_tree.itemBelow(nxt) if delta > 0 else self.asset_tree.itemAbove(nxt)
+
+    def shutdown_preview(self) -> None:
+        if self.preview_card is not None:
+            self.preview_card.stop_playback()
+        if self._quick_look_dlg is not None:
+            try:
+                self._quick_look_dlg.close()
+            except Exception:
+                pass
+        if self._owns_thumb_service and self._thumbnail_service is not None:
+            self._thumbnail_service.shutdown()
+
+    def hideEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        if self.preview_card is not None:
+            self.preview_card.stop_playback()
+        super().hideEvent(event)  # type: ignore[arg-type]
+
+    def closeEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        self.shutdown_preview()
+        super().closeEvent(event)  # type: ignore[arg-type]
 
 
 class ShortcutsDialog(QDialog):
@@ -507,6 +887,7 @@ class ShortcutsDialog(QDialog):
         ("Ctrl+I", "Ingest File… (Working / Repo)"),
         ("Ctrl+P", "Publish Deliverable…"),
         ("Ctrl+D", "Send Selected Media to DCC"),
+        ("Ctrl+Shift+D", "Browse Project Media to Send to DCC…"),
         ("Ctrl+M", "Open DCC Media Manager…"),
         ("Ctrl+S", "Save Inspector Metadata"),
         ("Ctrl+Shift+C", "Copy Metadata"),

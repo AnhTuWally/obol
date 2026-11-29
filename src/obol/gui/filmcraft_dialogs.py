@@ -94,7 +94,7 @@ class FilmCraftImportDialog(QDialog):
         self.active_fcproj = Path(active_fcproj).resolve() if active_fcproj else None
 
         self.setWindowTitle("Obol — Import && Update Media in FilmCraft")
-        self.resize(900, 600)
+        self.resize(1060, 620)
 
         ctx = self.workspace.resolve_working_file_context(self.active_fcproj) if self.active_fcproj else None
         init_project = default_project or (ctx.project_name if ctx else "") or self.hub.config.last_active_project
@@ -274,6 +274,7 @@ class FilmCraftImportDialog(QDialog):
                 ],
             )
             row.setData(0, Qt.ItemDataRole.UserRole, entry)
+        self.browser.refresh_row_thumbnails(proot)
 
     def _resolved_bin_path(self, entries: list[dict[str, Any]]) -> str:
         data = self.bin_combo.currentData()
@@ -346,6 +347,11 @@ class FilmCraftImportDialog(QDialog):
     def _on_apply_updates(self) -> None:
         self._sync_media_context()
         self.media_widget.apply_changes()
+
+    def closeEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        self.browser.shutdown_preview()
+        self.media_widget.shutdown_preview()
+        super().closeEvent(event)  # type: ignore[arg-type]
 
 
 

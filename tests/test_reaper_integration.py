@@ -215,6 +215,18 @@ class TestReaperIntegration(unittest.TestCase):
         presets = parse_reaper_render_presets(res_dir)
         self.assertEqual(presets, ["Wkly", "Master 48k WAV"])
 
+    def test_render_lib_brings_media_online_before_render(self) -> None:
+        lua = render_obol_lib_lua()
+        direct_body = lua.split("function M.exec_render_direct", 1)[1].split("function M.exec_open_render_dialog", 1)[0]
+        online_idx = direct_body.find("40439")
+        render_idx = direct_body.find("42230")
+        self.assertGreaterEqual(online_idx, 0)
+        self.assertGreater(render_idx, online_idx)
+
+        dialog_body = lua.split("function M.exec_open_render_dialog", 1)[1].split("function M.dispatch", 1)[0]
+        self.assertIn("40439", dialog_body)
+        self.assertLess(dialog_body.find("40439"), dialog_body.find("40015"))
+
     def test_reaper_installer_install_idempotent_and_uninstall(self) -> None:
         res_dir = self.root / "REAPER_RES"
         (res_dir / "Scripts").mkdir(parents=True, exist_ok=True)

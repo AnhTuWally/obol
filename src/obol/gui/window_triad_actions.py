@@ -10,17 +10,25 @@ from typing import Any, Callable, Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
     QFileDialog,
     QInputDialog,
     QMessageBox,
     QTreeWidgetItem,
 )
 
+from obol.core.derive import (
+    DeriveSource,
+    execute_derive,
+    list_operations,
+    resolve_source_from_snapshot,
+)
 from obol.gui.components import (
     confirm_destructive_action,
     open_folder_in_os,
     run_with_busy_state,
 )
+from obol.gui.derive_dialog import DeriveRepresentationDialog
 from obol.gui.dialogs import (
     AddComponentDialog,
     IngestWorkingDialog,
@@ -118,6 +126,99 @@ class TriadActionsMixin:
             self._publish_flow([], default_deliverable=target[1], default_target_version=target[2])
         else:
             self._action_publish_deliverable()
+
+    def _resolve_selected_derive_source(self) -> Optional[DeriveSource]:
+        if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
+            return None
+        if self._selected_group_prefix or self._selected_repo_category or self._selected_deliv_category:
+            return None
+        tab_idx = self.triad_tabs.currentIndex()
+        if tab_idx == 1:
+            if not self.selected_repo_asset_path:
+                return None
+            ver = self._selected_repo_version()
+            try:
+                return resolve_source_from_snapshot(
+                    self.active_project_root,
+                    self.active_component_path,
+                    self.active_snapshot,
+                    kind="repo",
+                    asset_path=self.selected_repo_asset_path,
+                    version=ver,
+                )
+            except Exception:
+                return None
+        if tab_idx == 2:
+            target = self._selected_published_target()
+            if target is None:
+                return None
+            kind, dpath, ver, rel_path = target
+            try:
+                return resolve_source_from_snapshot(
+                    self.active_project_root,
+                    self.active_component_path,
+                    self.active_snapshot,
+                    kind="published",
+                    deliverable_path=dpath,
+                    version=ver,
+                    rel_path=rel_path if kind == "file" else "",
+                )
+            except Exception:
+                return None
+        return None
+
+    def _action_derive_selected(self, preselected_op_id: str = "") -> None:
+        source = self._resolve_selected_derive_source()
+        if source is None:
+            self.show_status_message("Select a Repo Asset or Published file to convert/derive", level="warning")
+            return
+        ops = list_operations(source.abs_path.suffix)
+        if not ops:
+            ext_label = source.abs_path.suffix or "this file type"
+            self.show_status_message(f"No built-in conversions available for {ext_label}", level="warning")
+            return
+        dlg = DeriveRepresentationDialog(
+            self,
+            self.hub,
+            self.workspace,
+            source,
+            preselected_op_id=preselected_op_id,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        op = dlg.selected_operation()
+        opts = dlg.selected_options()
+        dest = dlg.build_destination()
+
+        def _work(progress: Callable[[str], None]) -> Any:
+            return execute_derive(
+                self.workspace,
+                source,
+                op,
+                dest,
+                options=opts,
+                progress_cb=progress,
+            )
+
+        def _done(result: Any) -> None:
+            self.thumbnail_service.invalidate_path(result.output_abs_path)
+            if result.destination.component_path == self.active_component_path:
+                if result.destination.mode == "repo" and result.asset_path:
+                    self.selected_repo_asset_path = result.asset_path
+                    self.triad_tabs.setCurrentIndex(1)
+                elif result.deliverable_path:
+                    self.selected_deliverable_path = result.deliverable_path
+                    self.triad_tabs.setCurrentIndex(2)
+            self._refresh_component_triad()
+            self.show_status_message(f"✓ Derived {result.destination.component_path}/{result.output_rel_path}")
+
+        self._run_long_op(
+            _work,
+            _done,
+            busy=f"Running {op.label}…",
+            error_title="Convert / Derive Failed",
+            with_progress=True,
+        )
 
     def _action_context_ingest(self) -> None:
         idx = self.triad_tabs.currentIndex()

@@ -6,12 +6,13 @@ from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -19,13 +20,17 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSplitter,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid as _qt_is_valid
 
 from obol.core.hub import ObolHub
+from obol.core.preview import resolve_custom_thumbnail
+from obol.core.storage import load_component_snapshot
 from obol.core.workspace import ObolWorkspace
 from obol.gui.components import (
     DialogFooter,
@@ -35,7 +40,9 @@ from obol.gui.components import (
     repolish,
 )
 from obol.gui.icons import get_icon
+from obol.gui.preview_widgets import InspectorPreviewCard
 from obol.gui.theme import apply_studio_dark_theme
+from obol.gui.thumbnail_service import ThumbnailService
 from obol.gui.tokens import (
     DOWNGRADE,
     ERROR,
@@ -102,6 +109,19 @@ class DCCMediaManagerWidget(QWidget):
         self.extra_options: dict[str, Any] = dict(extra_options or {})
         self.last_scan: Optional[DCCMediaScanResult] = None
         self.last_apply: Optional[DCCMediaApplyResult] = None
+        self._inline_thumb_items: dict[str, list[QTableWidgetItem]] = {}
+        self._quick_look_dlg: Optional[Any] = None
+        self._owns_thumb_service = False
+
+        svc = getattr(parent, "thumbnail_service", None) if parent is not None else None
+        if svc is None and parent is not None:
+            win = parent.window()
+            svc = getattr(win, "thumbnail_service", None) if win is not None else None
+        if svc is None:
+            svc = ThumbnailService(self.hub, parent=self)
+            self._owns_thumb_service = True
+        self._thumbnail_service: ThumbnailService = svc
+        self._thumbnail_service.previewReady.connect(self._on_inline_thumb_ready)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -134,6 +154,18 @@ class DCCMediaManagerWidget(QWidget):
         self.show_external_chk.toggled.connect(lambda _checked: self.scan(silent=True))
         filter_row.addWidget(self.show_external_chk)
 
+        self.thumbs_check = QCheckBox("Thumbs")
+        self.thumbs_check.setChecked(bool(self.hub.config.show_inline_thumbnails))
+        self.thumbs_check.setToolTip("Show inline thumbnails for media that have one")
+        self.thumbs_check.toggled.connect(self._on_thumbs_toggled)
+        filter_row.addWidget(self.thumbs_check)
+
+        self.preview_pane_check = QCheckBox("Preview")
+        self.preview_pane_check.setChecked(True)
+        self.preview_pane_check.setToolTip("Show live side preview pane")
+        self.preview_pane_check.toggled.connect(self._on_preview_pane_toggled)
+        filter_row.addWidget(self.preview_pane_check)
+
         self.scan_btn = QPushButton("Scan")
         self.scan_btn.setObjectName("SubtleToolButton")
         self.scan_btn.setIcon(get_icon("refresh", TEXT_SECONDARY, ICON_SM))
@@ -146,7 +178,10 @@ class DCCMediaManagerWidget(QWidget):
         self.summary_label.setObjectName("MutedText")
         layout.addWidget(self.summary_label)
 
-        # Loaded Media Table
+        # Content splitter: Left = Loaded Media Table, Right = Live Preview Pane
+        self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.content_splitter.setHandleWidth(6)
+
         self.media_table = QTableWidget(0, 8)
         self.media_table.setAlternatingRowColors(True)
         self.media_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -166,9 +201,86 @@ class DCCMediaManagerWidget(QWidget):
         hdr.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
         self.media_table.itemChanged.connect(self._on_table_item_changed)
+        self.media_table.currentCellChanged.connect(lambda _r, _c, _pr, _pc: self._sync_preview_pane())
+        self.media_table.itemSelectionChanged.connect(self._sync_preview_pane)
         self.media_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.media_table.customContextMenuRequested.connect(self._on_table_context_menu)
-        layout.addWidget(self.media_table, 1)
+        sc_ql = QShortcut(QKeySequence(Qt.Key.Key_Space), self.media_table, activated=self._action_quick_look)
+        sc_ql.setContext(Qt.ShortcutContext.WidgetShortcut)
+
+        self.preview_pane = QFrame(self.content_splitter)
+        self.preview_pane.setObjectName("PanelCard")
+        self.preview_pane.setMinimumWidth(240)
+        self.preview_pane.setMaximumWidth(380)
+        pv_lay = QVBoxLayout(self.preview_pane)
+        pv_lay.setContentsMargins(10, 10, 10, 10)
+        pv_lay.setSpacing(6)
+
+        pv_hdr = QHBoxLayout()
+        pv_hdr.setSpacing(6)
+        self.preview_badge = QLabel("Preview")
+        self.preview_badge.setObjectName("ContextBadge")
+        pv_hdr.addWidget(self.preview_badge)
+        pv_hdr.addStretch(1)
+        pv_lay.addLayout(pv_hdr)
+
+        self.preview_title_label = QLabel("No media selected")
+        pv_tfont = QFont(self.font())
+        pv_tfont.setBold(True)
+        pv_tfont.setPointSize(max(10, pv_tfont.pointSize() + 1))
+        self.preview_title_label.setFont(pv_tfont)
+        self.preview_title_label.setWordWrap(True)
+        pv_lay.addWidget(self.preview_title_label)
+
+        self.preview_subtitle_label = QLabel("")
+        self.preview_subtitle_label.setObjectName("MutedText")
+        self.preview_subtitle_label.setWordWrap(True)
+        pv_lay.addWidget(self.preview_subtitle_label)
+
+        self.preview_card = InspectorPreviewCard(self._thumbnail_service, parent=self.preview_pane)
+        self.preview_card.quickLookRequested.connect(self._action_quick_look)
+        self.preview_card.hide()
+        pv_lay.addWidget(self.preview_card)
+
+        self.preview_empty_label = QLabel("Select a media row to preview\nPress Space for full Quick Preview")
+        self.preview_empty_label.setObjectName("MutedText")
+        self.preview_empty_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.preview_empty_label.setWordWrap(True)
+        pv_lay.addWidget(self.preview_empty_label, 1)
+
+        self.preview_details_label = QLabel("")
+        self.preview_details_label.setObjectName("MutedText")
+        self.preview_details_label.setWordWrap(True)
+        self.preview_details_label.hide()
+        pv_lay.addWidget(self.preview_details_label)
+
+        pv_lay.addStretch(1)
+
+        pv_actions = QHBoxLayout()
+        pv_actions.setSpacing(6)
+        self.preview_ql_btn = QPushButton("Quick Preview (Space)")
+        self.preview_ql_btn.setObjectName("SubtleToolButton")
+        self.preview_ql_btn.setIcon(get_icon("eye", TEXT_SECONDARY, ICON_SM))
+        self.preview_ql_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.preview_ql_btn.setEnabled(False)
+        self.preview_ql_btn.clicked.connect(self._action_quick_look)
+        pv_actions.addWidget(self.preview_ql_btn, 1)
+
+        self.preview_folder_btn = QPushButton("Folder")
+        self.preview_folder_btn.setObjectName("SubtleToolButton")
+        self.preview_folder_btn.setIcon(get_icon("folder", TEXT_SECONDARY, ICON_SM))
+        self.preview_folder_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.preview_folder_btn.setEnabled(False)
+        self.preview_folder_btn.clicked.connect(self._action_open_selected_folder)
+        pv_actions.addWidget(self.preview_folder_btn)
+        pv_lay.addLayout(pv_actions)
+
+        self.content_splitter.addWidget(self.media_table)
+        self.content_splitter.addWidget(self.preview_pane)
+        self.content_splitter.setStretchFactor(0, 1)
+        self.content_splitter.setStretchFactor(1, 0)
+        self.content_splitter.setSizes([740, 300])
+        layout.addWidget(self.content_splitter, 1)
 
         # REAPER-specific live options
         self.reaper_opts_widget = QWidget()
@@ -302,6 +414,9 @@ class DCCMediaManagerWidget(QWidget):
         return result
 
     def _populate_table(self, result: DCCMediaScanResult) -> None:
+        self._inline_thumb_items.clear()
+        show_thumbs = self.thumbs_check.isChecked()
+        self.media_table.setIconSize(QSize(32, 20) if show_thumbs else QSize(16, 16))
         self.media_table.blockSignals(True)
         self.media_table.setRowCount(0)
 
@@ -366,10 +481,12 @@ class DCCMediaManagerWidget(QWidget):
             status_it = QTableWidgetItem()
             self.media_table.setItem(row_idx, 7, status_it)
             self._update_row_status_cell(row_idx)
+            self._request_row_thumbnail(row_idx)
 
         self.media_table.blockSignals(False)
         self._apply_row_filters()
         self._refresh_summary_and_apply_btn()
+        self._sync_preview_pane()
 
     def _row_item(self, row_idx: int) -> Optional[LoadedMediaItem]:
         chk = self.media_table.item(row_idx, 0)
@@ -443,6 +560,9 @@ class DCCMediaManagerWidget(QWidget):
         self.media_table.blockSignals(False)
         self._apply_row_filters()
         self._refresh_summary_and_apply_btn()
+        self._request_row_thumbnail(row_idx)
+        if row_idx == self.media_table.currentRow():
+            self._sync_preview_pane()
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
         if item.column() == 0:
@@ -630,6 +750,12 @@ class DCCMediaManagerWidget(QWidget):
             return
 
         menu = QMenu(self)
+        pinfo = self._preview_info_for_row(row_idx)
+        act_ql = None
+        if pinfo is not None:
+            act_ql = menu.addAction("Quick Preview\tSpace")
+            act_ql.setIcon(get_icon("eye", TEXT_SECONDARY, ICON_SM))
+            menu.addSeparator()
         if item.tracked and item.available_versions:
             act_latest = menu.addAction(f"Switch to Latest (v{item.latest_version:03d})")
             act_latest.triggered.connect(lambda: self._set_row_target_version(row_idx, item.latest_version))
@@ -653,7 +779,225 @@ class DCCMediaManagerWidget(QWidget):
             act_open.triggered.connect(lambda: open_folder_in_os(item.file_path.parent) if item.file_path else None)
 
         if not menu.isEmpty():
-            menu.exec(self.media_table.viewport().mapToGlobal(pos))
+            chosen = menu.exec(self.media_table.viewport().mapToGlobal(pos))
+            if act_ql is not None and chosen == act_ql:
+                self._action_quick_look()
+
+    # ---- Preview & Selective Inline Thumbnails -----------------------------------------------------------
+
+    def _resolve_custom_thumb_for_item(self, item: LoadedMediaItem, version_num: int) -> Optional[Path]:
+        if not item.tracked or not item.project_root or not item.component:
+            return None
+        try:
+            snap = load_component_snapshot(item.project_root, item.component)
+        except Exception:
+            return None
+        thumb_rel = ""
+        if item.scope == "repo":
+            asset = snap.repo_assets.get(item.asset_key)
+            if asset is not None:
+                thumb_rel = str(asset.custom.get("thumbnail") or "")
+        elif item.scope == "published":
+            if item.asset_key == "__legacy__":
+                bundle = next((v for v in snap.published_versions if v.version == version_num), None)
+            else:
+                deliv = snap.published_deliverables.get(item.asset_key)
+                bundle = next((v for v in deliv.versions if v.version == version_num), None) if deliv else None
+            if bundle is not None:
+                thumb_rel = str(bundle.custom.get("thumbnail") or "")
+        if not thumb_rel:
+            return None
+        return resolve_custom_thumbnail(item.project_root, item.component, thumb_rel)
+
+    def _preview_info_for_row(self, row_idx: int) -> Optional[dict[str, Any]]:
+        if row_idx < 0 or row_idx >= self.media_table.rowCount():
+            return None
+        item = self._row_item(row_idx)
+        if item is None:
+            return None
+        choice = self._row_choice(row_idx)
+        target_path = choice.file_path if (item.tracked and choice is not None and choice.file_path) else item.file_path
+        if target_path is None:
+            return None
+        ver_num = choice.version if (item.tracked and choice is not None) else item.current_version
+        custom_thumb = self._resolve_custom_thumb_for_item(item, ver_num)
+        ver_lbl = choice.version_label if (item.tracked and choice is not None) else (
+            f"v{item.current_version:03d}" if item.tracked and item.current_version > 0 else "External"
+        )
+        badge = "Tracked" if item.tracked else "External"
+        sub_parts = [p for p in (item.location, item.asset_key or target_path.name, ver_lbl) if p]
+        return {
+            "path": target_path,
+            "custom_thumb": custom_thumb,
+            "badge": badge,
+            "title": item.display_name or target_path.name,
+            "subtitle": "  •  ".join(sub_parts),
+            "note": choice.comment if (choice is not None and choice.comment) else "",
+            "is_remote": (item.status == MediaStatus.MISSING and not target_path.is_file()),
+        }
+
+    def _request_row_thumbnail(self, row_idx: int) -> None:
+        name_it = self.media_table.item(row_idx, 2)
+        if name_it is None:
+            return
+        if not self.thumbs_check.isChecked():
+            name_it.setIcon(QIcon())
+            return
+        info = self._preview_info_for_row(row_idx)
+        if info is None:
+            name_it.setIcon(QIcon())
+            return
+        req_key, hit = self._thumbnail_service.request_preview(
+            info["path"],
+            bucket="row",
+            target_size=(64, 40),
+            custom_thumb_path=info["custom_thumb"],
+            is_remote_only=info["is_remote"],
+        )
+        if hit is not None:
+            pix, _meta = hit
+            if pix is not None and not pix.isNull():
+                name_it.setIcon(QIcon(pix))
+            else:
+                name_it.setIcon(QIcon())
+        else:
+            name_it.setIcon(QIcon())
+            self._inline_thumb_items.setdefault(req_key, []).append(name_it)
+
+    def _on_thumbs_toggled(self, checked: bool) -> None:
+        self.hub.config.show_inline_thumbnails = bool(checked)
+        self.hub.save_config()
+        self._inline_thumb_items.clear()
+        self.media_table.setIconSize(QSize(32, 20) if checked else QSize(16, 16))
+        for r in range(self.media_table.rowCount()):
+            self._request_row_thumbnail(r)
+
+    def _on_preview_pane_toggled(self, checked: bool) -> None:
+        self.preview_pane.setVisible(bool(checked))
+        if not checked:
+            self.preview_card.stop_playback()
+        else:
+            self._sync_preview_pane()
+
+    def _on_inline_thumb_ready(self, req_key: str, pix: object, _meta: object) -> None:
+        items = self._inline_thumb_items.pop(req_key, [])
+        if not items or not self.thumbs_check.isChecked():
+            return
+        if not isinstance(pix, QPixmap) or pix.isNull():
+            return
+        icon = QIcon(pix)
+        for it in items:
+            if _qt_is_valid(it) and it.tableWidget() is self.media_table:
+                it.setIcon(icon)
+
+    def _active_preview_row(self) -> int:
+        curr = self.media_table.currentRow()
+        if curr >= 0 and not self.media_table.isRowHidden(curr):
+            return curr
+        sel = sorted({it.row() for it in self.media_table.selectedItems() if not self.media_table.isRowHidden(it.row())})
+        return sel[0] if sel else -1
+
+    def _sync_preview_pane(self) -> None:
+        if not self.preview_pane_check.isChecked():
+            return
+        row_idx = self._active_preview_row()
+        info = self._preview_info_for_row(row_idx)
+        if info is None:
+            self.preview_badge.setText("Preview")
+            self.preview_title_label.setText("No media selected")
+            self.preview_subtitle_label.setText("")
+            self.preview_details_label.hide()
+            self.preview_empty_label.show()
+            self.preview_ql_btn.setEnabled(False)
+            self.preview_folder_btn.setEnabled(False)
+            self.preview_card.set_target(None)
+            return
+
+        self.preview_empty_label.hide()
+        self.preview_badge.setText(info["badge"])
+        self.preview_title_label.setText(info["title"])
+        self.preview_subtitle_label.setText(info["subtitle"])
+        if info["note"]:
+            self.preview_details_label.setText(f"Note: {info['note']}")
+            self.preview_details_label.show()
+        else:
+            self.preview_details_label.hide()
+        self.preview_ql_btn.setEnabled(True)
+        self.preview_folder_btn.setEnabled(info["path"].parent.exists())
+        self.preview_card.set_target(
+            info["path"],
+            custom_thumb_path=info["custom_thumb"],
+            title=info["title"],
+            file_count=1,
+            is_remote_only=info["is_remote"],
+            can_customize=False,
+        )
+
+    def _action_open_selected_folder(self) -> None:
+        info = self._preview_info_for_row(self._active_preview_row())
+        if info is not None:
+            open_folder_in_os(info["path"].parent)
+
+    def _action_quick_look(self) -> None:
+        info = self._preview_info_for_row(self._active_preview_row())
+        if info is None:
+            return
+        from obol.gui.preview_widgets import QuickLookDialog
+
+        if self._quick_look_dlg is None:
+            self._quick_look_dlg = QuickLookDialog(self._thumbnail_service, parent=self)
+            self._quick_look_dlg.stepRequested.connect(self._step_quick_look)
+        self._quick_look_dlg.show_target(
+            info["path"],
+            custom_thumb_path=info["custom_thumb"],
+            title=info["title"],
+            is_remote_only=info["is_remote"],
+            note=info["note"],
+        )
+        self._quick_look_dlg.show()
+        self._quick_look_dlg.raise_()
+        self._quick_look_dlg.activateWindow()
+
+    def _step_quick_look(self, delta: int) -> None:
+        curr = self._active_preview_row()
+        if curr < 0:
+            return
+        total = self.media_table.rowCount()
+        r = curr + delta
+        while 0 <= r < total:
+            if not self.media_table.isRowHidden(r):
+                info = self._preview_info_for_row(r)
+                if info is not None:
+                    self.media_table.selectRow(r)
+                    self.media_table.setCurrentCell(r, 2)
+                    if self._quick_look_dlg is not None and self._quick_look_dlg.isVisible():
+                        self._quick_look_dlg.show_target(
+                            info["path"],
+                            custom_thumb_path=info["custom_thumb"],
+                            title=info["title"],
+                            is_remote_only=info["is_remote"],
+                            note=info["note"],
+                        )
+                    return
+            r += delta
+
+    def shutdown_preview(self) -> None:
+        self.preview_card.stop_playback()
+        if self._quick_look_dlg is not None:
+            try:
+                self._quick_look_dlg.close()
+            except Exception:
+                pass
+        if self._owns_thumb_service:
+            self._thumbnail_service.shutdown()
+
+    def hideEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        self.preview_card.stop_playback()
+        super().hideEvent(event)  # type: ignore[arg-type]
+
+    def closeEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        self.shutdown_preview()
+        super().closeEvent(event)  # type: ignore[arg-type]
 
     def apply_changes(self) -> Optional[DCCMediaApplyResult]:
         switches = self.pending_switches()
@@ -701,7 +1045,7 @@ class DCCMediaManagerDialog(QDialog):
         self._initial_target_file = target_file
 
         self.setWindowTitle("Obol — DCC Media Manager")
-        self.resize(1020, 620)
+        self.resize(1160, 640)
         apply_studio_dark_theme(self)
 
         layout = QVBoxLayout(self)
@@ -850,3 +1194,7 @@ class DCCMediaManagerDialog(QDialog):
         res = self.manager_widget.scan(silent=silent)
         self._update_status_pill(res.session)
         return res
+
+    def closeEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        self.manager_widget.shutdown_preview()
+        super().closeEvent(event)  # type: ignore[arg-type]

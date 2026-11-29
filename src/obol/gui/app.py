@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QShortcut
+from shiboken6 import isValid as qt_is_valid
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -43,6 +44,7 @@ from PySide6.QtWidgets import (
 
 from obol.core.hub import ObolHub
 from obol.core.models import ComponentSnapshot, VaultStatus
+from obol.core.preview import resolve_custom_thumbnail
 from obol.core.storage import (
     Reconciler,
     discover_project_components,
@@ -80,9 +82,11 @@ from obol.gui.drop_widgets import DropTreeWidget, install_tab_hover_switch
 from obol.gui.icons import get_icon, resolve_component_icon
 from obol.gui.integrations_dialog import IntegrationsManagerDialog
 from obol.gui.metadata_widgets import CustomMetadataEditor
+from obol.gui.preview_widgets import InspectorPreviewCard
 from obol.gui.software_icons import get_software_icon
 from obol.gui.status_poller import BackgroundPoller
 from obol.gui.theme import apply_studio_dark_theme
+from obol.gui.thumbnail_service import ThumbnailService
 from obol.gui.tokens import (
     ACCENT_LIGHT,
     DANGER_TEXT,
@@ -159,6 +163,10 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             filmcraft_bridge=self.filmcraft_bridge,
             allow_resolve_studio_api=allow_studio,
         )
+        self.thumbnail_service = ThumbnailService(self.hub, parent=self)
+        self.thumbnail_service.previewReady.connect(self._on_inline_thumbnail_ready)
+        self._inline_thumb_targets: dict[str, list[tuple[QTreeWidget, QTreeWidgetItem, int]]] = {}
+        self._quick_look_dlg: Optional[Any] = None
 
         self.active_project_name: str = initial_project or self.hub.config.last_active_project
         self.active_project_root: Optional[Path] = None
@@ -466,6 +474,18 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
 
         self.triad_tabs = QTabWidget()
         install_tab_hover_switch(self.triad_tabs)
+        self.inline_thumbs_btn = QToolButton()
+        self.inline_thumbs_btn.setObjectName("SubtleToolButton")
+        self.inline_thumbs_btn.setText("Thumbs")
+        self.inline_thumbs_btn.setIcon(get_icon("image", TEXT_SECONDARY, ICON_SM))
+        self.inline_thumbs_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.inline_thumbs_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.inline_thumbs_btn.setCheckable(True)
+        self.inline_thumbs_btn.setChecked(bool(self.hub.config.show_inline_thumbnails))
+        self.inline_thumbs_btn.setMaximumHeight(24)
+        self.inline_thumbs_btn.setToolTip("Show inline file thumbnails in Working, Repo Assets, and Published lists")
+        self.inline_thumbs_btn.toggled.connect(self._toggle_inline_thumbnails)
+        self.triad_tabs.setCornerWidget(self.inline_thumbs_btn, Qt.Corner.TopRightCorner)
 
         # Tab 0: Working
         working_tab = QWidget()
@@ -820,6 +840,15 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.dcc_send_btn.clicked.connect(self._action_send_selected_to_active_dcc)
         dcc_bar_layout.addWidget(self.dcc_send_btn, 2)
 
+        self.dcc_browse_btn = QPushButton("Browse…")
+        self.dcc_browse_btn.setIcon(get_icon("search", TEXT_SECONDARY, ICON_SM))
+        self.dcc_browse_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.dcc_browse_btn.setToolTip(
+            "Browse every repo asset and published deliverable in the project and send to a DCC (Ctrl+Shift+D)"
+        )
+        self.dcc_browse_btn.clicked.connect(self._action_open_dcc_send_browser)
+        dcc_bar_layout.addWidget(self.dcc_browse_btn, 1)
+
         self.dcc_media_btn = QPushButton("Media…")
         self.dcc_media_btn.setIcon(get_icon("layers", TEXT_SECONDARY, ICON_SM))
         self.dcc_media_btn.setIconSize(QSize(ICON_SM, ICON_SM))
@@ -893,6 +922,17 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.insp_lineage_label.setWordWrap(True)
         p3_layout.addWidget(self.insp_lineage_label)
 
+        self.inspector_preview_card = InspectorPreviewCard(self.thumbnail_service, parent=insp_body)
+        self.inspector_preview_card.set_collapsed(bool(self._recall_ui_value("preview_card_collapsed", False)))
+        self.inspector_preview_card.collapsedChanged.connect(
+            lambda c: self._remember_ui_value("preview_card_collapsed", bool(c))
+        )
+        self.inspector_preview_card.quickLookRequested.connect(self._action_quick_look)
+        self.inspector_preview_card.setCustomThumbnailRequested.connect(self._action_set_custom_thumbnail)
+        self.inspector_preview_card.clearCustomThumbnailRequested.connect(self._action_clear_custom_thumbnail)
+        self.inspector_preview_card.hide()
+        p3_layout.addWidget(self.inspector_preview_card)
+
         # Action-First Primary Controls
         self.launch_btn = QPushButton("Launch Working File")
         self.launch_btn.setObjectName("PrimaryButton")
@@ -959,6 +999,13 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.repo_new_ver_btn.setObjectName("SubtleToolButton")
         self.repo_new_ver_btn.clicked.connect(self._action_ingest_repo_version)
         ra_layout.addWidget(self.repo_new_ver_btn)
+        self.repo_derive_btn = QPushButton("Convert / Derive…")
+        self.repo_derive_btn.setObjectName("SubtleToolButton")
+        self.repo_derive_btn.setIcon(get_icon("convert", TEXT_SECONDARY, ICON_SM))
+        self.repo_derive_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.repo_derive_btn.setToolTip("Convert or extract a new representation from the selected file (Ctrl+Shift+T)")
+        self.repo_derive_btn.clicked.connect(lambda: self._action_derive_selected())
+        ra_layout.addWidget(self.repo_derive_btn)
         p3_layout.addWidget(self.repo_actions_box)
 
         # Published-Tab Only Actions
@@ -970,6 +1017,13 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.pub_attach_btn.setObjectName("SubtleToolButton")
         self.pub_attach_btn.clicked.connect(self._action_attach_to_selected_release)
         pa_layout.addWidget(self.pub_attach_btn)
+        self.pub_derive_btn = QPushButton("Convert / Derive…")
+        self.pub_derive_btn.setObjectName("SubtleToolButton")
+        self.pub_derive_btn.setIcon(get_icon("convert", TEXT_SECONDARY, ICON_SM))
+        self.pub_derive_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.pub_derive_btn.setToolTip("Convert or extract a new representation from the selected file (Ctrl+Shift+T)")
+        self.pub_derive_btn.clicked.connect(lambda: self._action_derive_selected())
+        pa_layout.addWidget(self.pub_derive_btn)
         p3_layout.addWidget(self.published_actions_box)
 
         sep1 = QFrame()
@@ -1058,7 +1112,10 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.meta_form.addRow(self.insp_comment_label, self.insp_comment_edit)
         p3_layout.addLayout(self.meta_form)
 
-        self.insp_custom_meta = CustomMetadataEditor(self, hidden_keys={"seed_template"})
+        self.insp_custom_meta = CustomMetadataEditor(
+            self,
+            hidden_keys={"seed_template", "thumbnail", "derived_from_sha256", "derived_op_label"},
+        )
         self.insp_custom_meta.edited.connect(self._on_metadata_field_edited)
         self.insp_custom_meta.committed.connect(self._on_metadata_editing_finished)
         p3_layout.addWidget(self.insp_custom_meta)
@@ -1376,7 +1433,9 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             ("Ctrl+Shift+S", "REAPER Increment Save", self._shortcut_reaper_increment_save),
             ("Ctrl+I", "Ingest… (Working / Repo) or Publish… (Published tab)", self._action_context_ingest),
             ("Ctrl+P", "Publish Deliverable…", self._action_publish_deliverable),
-            ("Ctrl+D", "Send Selected Media to DCC", self._action_send_selected_to_active_dcc),
+            ("Ctrl+Shift+T", "Convert / Derive Representation…", self._action_derive_selected),
+            ("Ctrl+D", "Send Selected Media to DCC (opens the browser if nothing is selected)", self._action_send_selected_to_active_dcc),
+            ("Ctrl+Shift+D", "Browse Project Media to Send to DCC…", self._action_open_dcc_send_browser),
             ("Ctrl+M", "Open DCC Media Manager…", lambda: self._action_open_dcc_media_manager()),
             ("Ctrl+S", "Save Inspector Metadata", lambda: self._save_inspector_metadata(silent_refresh=False)),
             ("Ctrl+Shift+C", "Copy Metadata", self._action_copy_metadata),
@@ -1388,6 +1447,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         ]
 
     _WIDGET_SHORTCUT_HELP: list[tuple[str, str]] = [
+        ("Space", "Quick Preview selected file (Working / Repo / Published)"),
         ("Alt+Up / Alt+Down", "Reorder Selected Component / Group (component tree)"),
         ("Double-click", "Open version / latest asset / release folder"),
     ]
@@ -1399,6 +1459,15 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         sc_up.setContext(Qt.ShortcutContext.WidgetShortcut)
         sc_down = QShortcut(QKeySequence("Alt+Down"), self.component_tree, activated=self._shortcut_move_component_down)
         sc_down.setContext(Qt.ShortcutContext.WidgetShortcut)
+        for tree_w in (
+            self.working_list,
+            self.repo_version_list,
+            self.repo_asset_tree,
+            self.published_version_tree,
+            self.published_deliverable_tree,
+        ):
+            sc_ql = QShortcut(QKeySequence(Qt.Key.Key_Space), tree_w, activated=self._action_quick_look)
+            sc_ql.setContext(Qt.ShortcutContext.WidgetShortcut)
 
     def _shortcut_reaper_increment_save(self) -> None:
         is_reaper_comp = bool(self.active_snapshot and self.active_snapshot.software == "reaper")
@@ -1564,10 +1633,19 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
                 event.ignore()  # type: ignore[attr-defined]
             return
         self._save_window_geometry()
+        if hasattr(self, "inspector_preview_card"):
+            self.inspector_preview_card.stop_playback()
+        if getattr(self, "_quick_look_dlg", None) is not None:
+            try:
+                self._quick_look_dlg.close()
+            except Exception:
+                pass
         if hasattr(self, "_dcc_poll_timer"):
             self._dcc_poll_timer.stop()
         if hasattr(self, "_status_poller"):
             self._status_poller.shutdown()
+        if hasattr(self, "thumbnail_service"):
+            self.thumbnail_service.shutdown()
         super().closeEvent(event)  # type: ignore[arg-type]
 
     def _confirm_discard_or_save_dirty_metadata(self) -> bool:
@@ -1797,6 +1875,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         return parent, parts[-1]
 
     def _load_active_project(self) -> None:
+        self._notify_send_browser_dirty()
         self.component_tree.clear()
         self._selected_group_prefix = ""
         self.workspace_stack.setCurrentIndex(0)
@@ -1975,6 +2054,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         "PUBLISHED_METADATA_UPDATED": "Edited {deliverable_path} {version_label} metadata",
         "PUBLISHED_VERSION_DELETED": "Deleted {deliverable_path} {version_label}",
         "DELIVERABLE_DELETED": "Deleted deliverable {deliverable_path}",
+        "FILE_DERIVED": "Derived {output_rel} ({op_label})",
         "RESOLVE_LINK_UPDATED": "Resolve project link changed",
     }
 
@@ -2317,6 +2397,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
 
     def _refresh_component_triad(self) -> None:
         self._refresh_component_triad_impl()
+        self._notify_send_browser_dirty()
         self._update_version_up_label()
         self._refresh_history_list()
 
@@ -2357,6 +2438,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         prev_working_ver = self._selected_working_version()
         self.working_list.blockSignals(True)
         self.working_list.clear()
+        self.working_list.setIconSize(QSize(32, 20) if self.hub.config.show_inline_thumbnails else QSize(16, 16))
         latest_w_ver = max((w.version for w in snap.working_versions), default=0)
         selected_w_item: Optional[QTreeWidgetItem] = None
         for w in reversed(snap.working_versions):
@@ -2384,6 +2466,14 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             item.setForeground(2, QColor(TEXT_FAINT))
             item.setForeground(3, QColor(TEXT_SUBTLE))
             item.setToolTip(0, f"{w.folder_rel}/{Path(w.primary_file).name}")
+            if w.primary_file:
+                self._request_row_thumbnail(
+                    self.working_list,
+                    item,
+                    1,
+                    primary_abs,
+                    custom_thumb_rel=str(w.custom.get("thumbnail") or ""),
+                )
             if selected_w_item is None or w.version == prev_working_ver:
                 selected_w_item = item
         self.working_list.blockSignals(False)
@@ -2518,6 +2608,10 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             self._sync_inspector_to_active_tab()
             return
         self.repo_ver_header.setText(f"Versions in repo/{apath}/")
+        self.repo_version_list.setIconSize(
+            QSize(32, 20) if self.hub.config.show_inline_thumbnails else QSize(16, 16)
+        )
+        asset_thumb_rel = str(asset.custom.get("thumbnail") or "")
         for rv in reversed(asset.versions):
             primary_tf = rv.files[0] if rv.files else None
             size_txt = _format_size(primary_tf.size_bytes) if primary_tf else "—"
@@ -2532,6 +2626,14 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             item.setForeground(2, QColor(TEXT_FAINT))
             item.setForeground(3, QColor(TEXT_SUBTLE))
             self.repo_version_list.addTopLevelItem(item)
+            if rv.primary_file and self.active_project_root and self.active_component_path:
+                self._request_row_thumbnail(
+                    self.repo_version_list,
+                    item,
+                    1,
+                    self.active_project_root / self.active_component_path / rv.primary_file,
+                    custom_thumb_rel=asset_thumb_rel,
+                )
         self.repo_version_list.blockSignals(False)
         if self.repo_version_list.count() > 0:
             self.repo_version_list.setCurrentRow(0)
@@ -2606,6 +2708,9 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             versions = deliv.versions
             self.pub_ver_header.setText(f"Releases in published/{dpath}/")
 
+        self.published_version_tree.setIconSize(
+            QSize(32, 20) if self.hub.config.show_inline_thumbnails else QSize(16, 16)
+        )
         first_ver_item: Optional[QTreeWidgetItem] = None
         for pv in reversed(versions):
             ftypes = sorted({(tf.file_type or Path(tf.rel_path).suffix.lstrip(".")).upper() for tf in pv.files if tf.rel_path})
@@ -2619,6 +2724,16 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             ver_item.setForeground(1, QColor(INFO))
             ver_item.setForeground(2, QColor(TEXT_FAINT))
             ver_item.setForeground(3, QColor(TEXT_SUBTLE))
+            pv_thumb_rel = str(pv.custom.get("thumbnail") or "")
+            pv_primary_rel = pv.primary_file or (pv.files[0].rel_path if pv.files else "")
+            if pv_primary_rel and self.active_project_root and self.active_component_path:
+                self._request_row_thumbnail(
+                    self.published_version_tree,
+                    ver_item,
+                    0,
+                    self.active_project_root / self.active_component_path / pv_primary_rel,
+                    custom_thumb_rel=pv_thumb_rel,
+                )
             if first_ver_item is None:
                 first_ver_item = ver_item
             for tf in pv.files:
@@ -2631,6 +2746,14 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
                 child.setFont(2, self._mono_font)
                 child.setForeground(1, QColor(TEXT_FAINT))
                 child.setForeground(2, QColor(TEXT_FAINT))
+                if tf.rel_path and self.active_project_root and self.active_component_path:
+                    self._request_row_thumbnail(
+                        self.published_version_tree,
+                        child,
+                        0,
+                        self.active_project_root / self.active_component_path / tf.rel_path,
+                        custom_thumb_rel=pv_thumb_rel,
+                    )
         self.published_version_tree.expandAll()
         self.published_version_tree.blockSignals(False)
         if first_ver_item is not None:
@@ -2647,6 +2770,65 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             self.published_version_tree.blockSignals(False)
             return
         self._sync_inspector_to_active_tab()
+
+    # ---------------- Inline Row Thumbnails ----------------
+
+    def _toggle_inline_thumbnails(self, checked: bool) -> None:
+        self.hub.config.show_inline_thumbnails = bool(checked)
+        self.hub.save_config()
+        self._refresh_inline_thumbnails_for_active_component()
+
+    def _refresh_inline_thumbnails_for_active_component(self) -> None:
+        self._inline_thumb_targets.clear()
+        if self.active_project_root and self.active_component_path:
+            self._refresh_component_triad_impl()
+        else:
+            for tree_w in (self.working_list, self.repo_version_list, self.published_version_tree):
+                tree_w.setIconSize(
+                    QSize(32, 20) if self.hub.config.show_inline_thumbnails else QSize(16, 16)
+                )
+
+    def _request_row_thumbnail(
+        self,
+        tree: QTreeWidget,
+        item: QTreeWidgetItem,
+        col: int,
+        abs_path: Path,
+        *,
+        custom_thumb_rel: str = "",
+    ) -> None:
+        if not self.hub.config.show_inline_thumbnails:
+            return
+        custom_thumb: Optional[Path] = None
+        if custom_thumb_rel and self.active_project_root and self.active_component_path:
+            custom_thumb = resolve_custom_thumbnail(
+                self.active_project_root, self.active_component_path, custom_thumb_rel
+            )
+
+        req_key, hit = self.thumbnail_service.request_preview(
+            abs_path,
+            bucket="row",
+            target_size=(64, 40),
+            custom_thumb_path=custom_thumb,
+            is_remote_only=self._is_vault_remote_only(abs_path),
+        )
+        if hit is not None:
+            pix, _meta = hit
+            if pix is not None and not pix.isNull():
+                item.setIcon(col, QIcon(pix))
+            return
+        self._inline_thumb_targets.setdefault(req_key, []).append((tree, item, col))
+
+    def _on_inline_thumbnail_ready(self, req_key: str, pix: object, _meta: object) -> None:
+        targets = self._inline_thumb_targets.pop(req_key, [])
+        if not targets or not self.hub.config.show_inline_thumbnails:
+            return
+        if not isinstance(pix, QPixmap) or pix.isNull():
+            return
+        icon = QIcon(pix)
+        for tree, item, col in targets:
+            if qt_is_valid(tree) and qt_is_valid(item) and item.treeWidget() is tree:
+                item.setIcon(col, icon)
 
     def open_new_project_wizard(self) -> None:
         dlg = NewProjectWizardDialog(self, self.hub, self.workspace)

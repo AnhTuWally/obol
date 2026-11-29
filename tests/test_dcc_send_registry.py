@@ -243,7 +243,9 @@ class TestDCCSendRegistry(unittest.TestCase):
                 self.assertFalse(win.dcc_exchange_bar.isHidden())
                 self.assertEqual(win.dcc_target_combo.itemText(0), "Auto (No Live DCC)")
                 self.assertFalse(win.dcc_mode_combo.isEnabled())
-                self.assertFalse(win.dcc_send_btn.isEnabled())
+                # Working tab: Send opens the project-wide browser, so it stays enabled
+                self.assertTrue(win.dcc_send_btn.isEnabled())
+                self.assertEqual(win.dcc_send_btn.text(), "Browse && Send…")
                 self.assertEqual(win.dcc_export_btn.text(), "Export (REAPER)…")
                 self.assertFalse(win.dcc_export_btn.icon().isNull())
                 self.assertFalse(win.dcc_send_btn.icon().isNull())

@@ -236,6 +236,8 @@ class GlobalConfig:
     dcc_default_modes: dict[str, str] = field(default_factory=dict)
     # Resolve banner turns amber when the linked project is open and the last Save Version is older than this
     resolve_save_reminder_minutes: int = 60
+    show_inline_thumbnails: bool = True
+    thumbnail_cache_max_mb: int = 200
     vault: VaultConfig = field(default_factory=VaultConfig)
     software: dict[str, SoftwareProfile] = field(default_factory=default_software_profiles)
 
@@ -250,6 +252,8 @@ class GlobalConfig:
             "last_used_dcc_target": self.last_used_dcc_target,
             "dcc_default_modes": self.dcc_default_modes,
             "resolve_save_reminder_minutes": self.resolve_save_reminder_minutes,
+            "show_inline_thumbnails": self.show_inline_thumbnails,
+            "thumbnail_cache_max_mb": self.thumbnail_cache_max_mb,
             "vault": self.vault.to_dict(),
             "software": {k: v.to_dict() for k, v in self.software.items()},
         })
@@ -279,6 +283,8 @@ class GlobalConfig:
             last_used_dcc_target=str(data.get("last_used_dcc_target", "")),
             dcc_default_modes=dcc_default_modes,
             resolve_save_reminder_minutes=_safe_int(data.get("resolve_save_reminder_minutes", 60), 60),
+            show_inline_thumbnails=bool(data.get("show_inline_thumbnails", True)),
+            thumbnail_cache_max_mb=max(10, _safe_int(data.get("thumbnail_cache_max_mb", 200), 200)),
             vault=VaultConfig.from_dict(data.get("vault", {})),
             software=sw,
         )

@@ -261,7 +261,7 @@ class ReaperImportDialog(QDialog):
         )
 
         self.setWindowTitle("Obol — Import && Update MIDI / Media in REAPER")
-        self.resize(940, 590)
+        self.resize(1060, 620)
 
         layout = QVBoxLayout(self)
 
@@ -415,6 +415,7 @@ class ReaperImportDialog(QDialog):
                 ],
             )
             row.setData(0, Qt.ItemDataRole.UserRole, entry)
+        self.browser.refresh_row_thumbnails(proot)
 
     def _on_import_selected(self) -> None:
         selected = self.asset_tree.selectedItems()
@@ -489,6 +490,11 @@ class ReaperImportDialog(QDialog):
     def _on_apply_updates(self) -> None:
         self._sync_media_context()
         self.media_widget.apply_changes()
+
+    def closeEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        self.browser.shutdown_preview()
+        self.media_widget.shutdown_preview()
+        super().closeEvent(event)  # type: ignore[arg-type]
 
 
 

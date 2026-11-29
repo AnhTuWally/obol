@@ -88,7 +88,7 @@ class ResolveImportDialog(QDialog):
         self.result_file = result_file
 
         self.setWindowTitle("Obol — Load Media into DaVinci Resolve")
-        self.resize(880, 580)
+        self.resize(1060, 620)
 
         resolve_proj = str(self.context_data.get("project_name", "")) or self.bridge.get_state().project_name
         binding = (
@@ -249,6 +249,7 @@ class ResolveImportDialog(QDialog):
                 ],
             )
             row.setData(0, Qt.ItemDataRole.UserRole, entry)
+        self.browser.refresh_row_thumbnails(proot)
 
     def _resolved_bin_path(self, entries: list[dict[str, Any]]) -> str:
         data = self.bin_combo.currentData()
@@ -357,6 +358,11 @@ class ResolveImportDialog(QDialog):
         if self.result_file is not None and getattr(res, "ok", False) and plan:
             _write_result_json(self.result_file, plan)
             self.accept()
+
+    def closeEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        self.browser.shutdown_preview()
+        self.media_widget.shutdown_preview()
+        super().closeEvent(event)  # type: ignore[arg-type]
 
 
 
