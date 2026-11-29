@@ -9,6 +9,19 @@ from pathlib import Path
 from typing import Any, Optional
 
 
+# Suggested deliverable names per software, shared by every publish/export dialog
+DEFAULT_DELIVERABLES: dict[str, list[str]] = {
+    "reaper": ["main", "stems", "midi"],
+    "resolve": ["main", "review", "dailies", "still"],
+    "filmcraft": ["main", "review", "dailies", "still", "interchange"],
+}
+
+
+def default_deliverables_for(software: str) -> list[str]:
+    """Deliverable name suggestions for a software key ("main" first; unknown software -> ["main"])."""
+    return list(DEFAULT_DELIVERABLES.get((software or "").strip().lower(), ["main"]))
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 

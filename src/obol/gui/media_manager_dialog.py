@@ -36,7 +36,15 @@ from obol.gui.components import (
 )
 from obol.gui.icons import get_icon
 from obol.gui.theme import apply_studio_dark_theme
-from obol.gui.tokens import ERROR, ICON_SM, SUCCESS, TEXT_MUTED, TEXT_SECONDARY, WARNING
+from obol.gui.tokens import (
+    DOWNGRADE,
+    ERROR,
+    ICON_SM,
+    SUCCESS,
+    TEXT_MUTED,
+    TEXT_SECONDARY,
+    WARNING,
+)
 from obol.plugins.media_registry import (
     DCCMediaApplyResult,
     DCCMediaContext,
@@ -49,7 +57,7 @@ from obol.plugins.media_registry import (
     MediaVersionChoice,
 )
 
-_DOWNGRADE_COLOR = "#60a5fa"
+_DOWNGRADE_COLOR = DOWNGRADE  # kept for compatibility
 
 
 def _format_size(size_bytes: int) -> str:

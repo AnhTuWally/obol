@@ -573,7 +573,7 @@ class ComponentAppearanceDialog(QDialog):
 
     def _pick_custom_color(self) -> None:
         initial = QColor(self._selected_color) if self._selected_color else QColor("#3b82f6")
-        chosen = QColorDialog.getColor(initial, self, "Choose Component Colour")
+        chosen = QColorDialog.getColor(initial, self, "Choose Component Color")
         if chosen.isValid():
             self._select_color(chosen.name())
 

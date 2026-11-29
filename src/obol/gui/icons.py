@@ -308,7 +308,7 @@ COMPONENT_ICON_CATALOG: list[tuple[str, str]] = [
     ("clapperboard", "Scene / Shot"),
     ("camera", "Camera"),
     ("image", "Image / Still"),
-    ("palette", "Colour / Art"),
+    ("palette", "Color / Art"),
     ("brush", "Paint / 2D"),
     ("cube", "3D / Model"),
     ("sparkles", "VFX / FX"),

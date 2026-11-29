@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from obol.core.models import default_deliverables_for
 from obol.core.hub import ObolHub
 from obol.core.models import VersionBundle
 from obol.core.storage import discover_project_components, load_component_snapshot
@@ -48,7 +49,15 @@ from obol.gui.components import (
 )
 from obol.gui.icons import get_icon
 from obol.gui.theme import apply_studio_dark_theme
-from obol.gui.tokens import ICON_SM, TEXT_SECONDARY
+from obol.gui.tokens import (
+    DOWNGRADE,
+    ERROR,
+    ICON_SM,
+    SUCCESS,
+    TEXT_MUTED,
+    TEXT_SECONDARY,
+    WARNING,
+)
 from obol.plugins.filmcraft_bridge import FilmCraftBridgeClient
 
 
@@ -203,12 +212,9 @@ class FilmCraftImportDialog(QDialog):
 
         layout.addWidget(self.tabs, 1)
 
-        close_row = QHBoxLayout()
-        close_row.addStretch()
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.reject)
-        close_row.addWidget(close_btn)
-        layout.addLayout(close_row)
+        layout.addWidget(DialogFooter(self, cancel_button=close_btn))
 
         if init_project:
             idx = self.project_combo.findText(init_project)
@@ -220,7 +226,7 @@ class FilmCraftImportDialog(QDialog):
         self.search_edit.textChanged.connect(self._populate_asset_tree)
         self._reload_target_fcproj_choices()
         self._populate_asset_tree()
-        remember_dialog_fields(self, "filmcraft_import", {})
+        remember_dialog_fields(self, "filmcraft_import", {}, save_on_close=True)
 
     def _refresh_bridge_pill(self) -> None:
         if self.bridge.is_live_bridge_listening():
@@ -414,15 +420,15 @@ class FilmCraftImportDialog(QDialog):
                 status_it.setText("Update Available")
             else:
                 status_it.setText(f"Upgrade → v{targ_v:03d}")
-            status_it.setForeground(QColor("#fbbf24"))
+            status_it.setForeground(QColor(WARNING))
             chk.setCheckState(Qt.CheckState.Checked)
         elif targ_v < curr_v:
             status_it.setText(f"Version Down → v{targ_v:03d}")
-            status_it.setForeground(QColor("#60a5fa"))
+            status_it.setForeground(QColor(DOWNGRADE))
             chk.setCheckState(Qt.CheckState.Checked)
         else:
             status_it.setText("Up to Date")
-            status_it.setForeground(QColor("#4ade80"))
+            status_it.setForeground(QColor(SUCCESS))
             chk.setCheckState(Qt.CheckState.Unchecked)
 
     def scan_project_updates(self) -> None:
@@ -455,7 +461,7 @@ class FilmCraftImportDialog(QDialog):
                 chk.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
                 exists = Path(fpath_str).is_file() and not bool(clip.get("offline", False))
                 status_it = QTableWidgetItem("External" if exists else "Missing")
-                status_it.setForeground(QColor("#9ca3af") if exists else QColor("#f87171"))
+                status_it.setForeground(QColor(TEXT_MUTED) if exists else QColor(ERROR))
                 self.updates_table.setItem(row_idx, 0, chk)
                 self.updates_table.setItem(row_idx, 1, QTableWidgetItem(str(clip.get("bin_path") or "Root")))
                 self.updates_table.setItem(row_idx, 2, QTableWidgetItem(str(clip.get("name") or Path(fpath_str).name)))
@@ -478,7 +484,7 @@ class FilmCraftImportDialog(QDialog):
             asset_it = QTableWidgetItem(f"{info['component']} / {info['kind']} / {info['asset_key']}")
             loaded_it = QTableWidgetItem(f"v{info['current_version']:03d}")
             status_it = QTableWidgetItem("Update Available" if info["update_available"] else "Up to Date")
-            status_it.setForeground(QColor("#fbbf24") if info["update_available"] else QColor("#4ade80"))
+            status_it.setForeground(QColor(WARNING) if info["update_available"] else QColor(SUCCESS))
 
             ver_combo = QComboBox()
             versions = list(info.get("available_versions") or [])
@@ -626,8 +632,8 @@ class FilmCraftExportPublishDialog(QDialog):
         self.tags_edit = QLineEdit()
         self.tags_edit.setPlaceholderText("comma-separated tags")
         deliv_form.addRow("Deliverable Name:", self.deliverable_combo)
-        deliv_form.addRow("Target Release:", self.target_ver_combo)
-        deliv_form.addRow("Release Note:", self.note_edit)
+        deliv_form.addRow("Target Version:", self.target_ver_combo)
+        deliv_form.addRow("Note:", self.note_edit)
         deliv_form.addRow("Tags:", self.tags_edit)
         layout.addLayout(deliv_form)
 
@@ -837,7 +843,7 @@ class FilmCraftExportPublishDialog(QDialog):
         self.deliverable_combo.blockSignals(True)
         curr_deliv = self.deliverable_combo.currentText().strip() or "main"
         self.deliverable_combo.clear()
-        defaults = ["main", "review", "dailies", "still", "interchange"]
+        defaults = default_deliverables_for("filmcraft")
         if proot and comp and proot.is_dir():
             snap = load_component_snapshot(proot, comp)
             for w in reversed(snap.working_versions):
@@ -874,7 +880,7 @@ class FilmCraftExportPublishDialog(QDialog):
                 next_v = max(existing_vers) + 1
         self.target_ver_combo.addItem(f"New Release (v{next_v:03d})", None)
         for ev in existing_vers:
-            self.target_ver_combo.addItem(f"Append to v{ev:03d}", ev)
+            self.target_ver_combo.addItem(f"Add to existing v{ev:03d}/", ev)
         dname = self.workspace.normalize_deliverable_name(self.deliverable_combo.currentText())
         self.output_name_edit.setPlaceholderText(f"Default: {dname}_v{next_v:03d}")
 

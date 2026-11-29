@@ -28,6 +28,10 @@ TEXT_PRIMARY = "#f4f4f5"
 TEXT_SECONDARY = "#d4d4d8"
 TEXT_MUTED = "#9ca3af"
 TEXT_DISABLED = "#71717a"
+TEXT_BRIGHT = "#e4e4e7"
+TEXT_WHITE = "#ffffff"
+TEXT_SUBTLE = "#a1a1aa"   # group labels, secondary metadata
+TEXT_FAINT = "#8e8e98"    # version/size columns, inactive icons
 
 # Accents & Semantics
 ACCENT = "#2563eb"
@@ -51,6 +55,9 @@ ERROR_TEXT = "#fecaca"
 ERROR_BORDER = "#ef4444"
 
 INFO = "#93c5fd"
+INFO_PALE = "#dbeafe"
+DOWNGRADE = "#60a5fa"     # media pinned to an older version than latest
+WARNING_PALE = "#fef3c7"
 
 DANGER_TEXT = "#fca5a5"
 DANGER_BORDER = "#4c1d1d"

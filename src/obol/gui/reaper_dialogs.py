@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from obol.core.models import default_deliverables_for
 from obol.core.hub import ObolHub
 from obol.core.models import VersionBundle
 from obol.core.storage import discover_project_components, load_component_snapshot
@@ -49,6 +50,7 @@ from obol.gui.components import (
     run_with_busy_state,
 )
 from obol.gui.theme import apply_studio_dark_theme
+from obol.gui.tokens import DOWNGRADE, ERROR, SUCCESS, TEXT_MUTED, WARNING
 from obol.plugins.base import launch_file_with_profile
 from obol.plugins.reaper import ReaperPlugin
 from obol.plugins.reaper_bridge import (
@@ -385,7 +387,7 @@ class ReaperImportDialog(QDialog):
         tu_btns.addWidget(self.version_down_btn)
         tu_btns.addWidget(self.set_latest_btn)
         tu_btns.addStretch()
-        self.apply_updates_btn = QPushButton("Update Selected")
+        self.apply_updates_btn = QPushButton("Apply Version Changes")
         self.apply_updates_btn.setObjectName("PrimaryButton")
         self.apply_updates_btn.clicked.connect(self._on_apply_updates)
         tu_btns.addWidget(self.apply_updates_btn)
@@ -394,12 +396,9 @@ class ReaperImportDialog(QDialog):
 
         layout.addWidget(self.tabs, 1)
 
-        bottom = QHBoxLayout()
-        bottom.addStretch()
         close_btn = QPushButton("Close")
-        close_btn.clicked.connect(self.accept)
-        bottom.addWidget(close_btn)
-        layout.addLayout(bottom)
+        close_btn.clicked.connect(self.reject)
+        layout.addWidget(DialogFooter(self, cancel_button=close_btn))
 
         if self._ctx:
             idx = self.project_combo.findText(self._ctx.project_name)
@@ -420,7 +419,7 @@ class ReaperImportDialog(QDialog):
             self.tabs.setCurrentIndex(initial_tab)
         if initial_tab == 1:
             self.scan_session_updates(silent_if_offline=True)
-        remember_dialog_fields(self, "reaper_import", {"insert_mode": self.insert_mode_combo, "update_mode": self.update_mode_combo, "midi_mode": self.midi_mode_combo, "match_length": self.match_length_chk, "show_external": self.show_external_chk})
+        remember_dialog_fields(self, "reaper_import", {"insert_mode": self.insert_mode_combo, "update_mode": self.update_mode_combo, "midi_mode": self.midi_mode_combo, "match_length": self.match_length_chk, "show_external": self.show_external_chk}, save_on_close=True)
 
     def _refresh_bridge_pill(self) -> None:
         st = self.bridge.get_state()
@@ -579,15 +578,15 @@ class ReaperImportDialog(QDialog):
         targ_v = int(ver_entry["version"])
         if targ_v > curr_v:
             status_it.setText(f"Upgrade → v{targ_v:03d}")
-            status_it.setForeground(QColor("#fbbf24"))
+            status_it.setForeground(QColor(WARNING))
             chk.setCheckState(Qt.CheckState.Checked)
         elif targ_v < curr_v:
             status_it.setText(f"Version Down → v{targ_v:03d}")
-            status_it.setForeground(QColor("#60a5fa"))
+            status_it.setForeground(QColor(DOWNGRADE))
             chk.setCheckState(Qt.CheckState.Checked)
         else:
             status_it.setText("Up to Date")
-            status_it.setForeground(QColor("#4ade80"))
+            status_it.setForeground(QColor(SUCCESS))
             chk.setCheckState(Qt.CheckState.Unchecked)
 
     def _populate_updates_row(self, info: dict[str, Any], offline: bool = False) -> None:
@@ -629,11 +628,11 @@ class ReaperImportDialog(QDialog):
         if not tracked:
             exists = bool(info.get("current_exists", True))
             asset_it = QTableWidgetItem("External (Unmanaged)")
-            asset_it.setForeground(QColor("#9ca3af"))
+            asset_it.setForeground(QColor(TEXT_MUTED))
             curr_it = QTableWidgetItem("—")
             ver_it = QTableWidgetItem("—")
             status_it = QTableWidgetItem("External" if exists else "Missing")
-            status_it.setForeground(QColor("#9ca3af") if exists else QColor("#f87171"))
+            status_it.setForeground(QColor(TEXT_MUTED) if exists else QColor(ERROR))
             self.updates_table.setItem(row_idx, 0, chk)
             self.updates_table.setItem(row_idx, 1, QTableWidgetItem(track_txt))
             self.updates_table.setItem(row_idx, 2, QTableWidgetItem(type_txt))
@@ -679,10 +678,10 @@ class ReaperImportDialog(QDialog):
 
         if info.get("update_available"):
             status_it = QTableWidgetItem(f"Upgrade → v{int(info['latest_version']):03d}")
-            status_it.setForeground(QColor("#fbbf24"))
+            status_it.setForeground(QColor(WARNING))
         else:
             status_it = QTableWidgetItem("Up to Date")
-            status_it.setForeground(QColor("#4ade80"))
+            status_it.setForeground(QColor(SUCCESS))
 
         self.updates_table.setItem(row_idx, 0, chk)
         self.updates_table.setItem(row_idx, 1, QTableWidgetItem(track_txt))
@@ -959,8 +958,8 @@ class ReaperExportPublishDialog(QDialog):
         self.tags_edit = QLineEdit()
         self.tags_edit.setPlaceholderText("comma-separated tags")
         deliv_form.addRow("Deliverable Name:", self.deliverable_combo)
-        deliv_form.addRow("Target Release:", self.target_ver_combo)
-        deliv_form.addRow("Release Note:", self.note_edit)
+        deliv_form.addRow("Target Version:", self.target_ver_combo)
+        deliv_form.addRow("Note:", self.note_edit)
         deliv_form.addRow("Tags:", self.tags_edit)
         layout.addLayout(deliv_form)
 
@@ -1101,7 +1100,7 @@ class ReaperExportPublishDialog(QDialog):
         self.deliverable_combo.blockSignals(True)
         curr_deliv = self.deliverable_combo.currentText().strip() or "main"
         self.deliverable_combo.clear()
-        defaults = ["main", "stems", "midi"]
+        defaults = default_deliverables_for("reaper")
         if proot and comp and proot.is_dir():
             snap = load_component_snapshot(proot, comp)
             for w in reversed(snap.working_versions):
@@ -1130,7 +1129,7 @@ class ReaperExportPublishDialog(QDialog):
                 next_v = max(existing_vers) + 1
         self.target_ver_combo.addItem(f"New Release (v{next_v:03d})", None)
         for ev in existing_vers:
-            self.target_ver_combo.addItem(f"Append to v{ev:03d}", ev)
+            self.target_ver_combo.addItem(f"Add to existing v{ev:03d}/", ev)
         if not self.direct_pattern_edit.text().strip():
             dname = self.workspace.normalize_deliverable_name(self.deliverable_combo.currentText())
             self.direct_pattern_edit.setPlaceholderText(f"Default: {dname}_v{next_v:03d} (or $track for stems)")
@@ -1349,7 +1348,7 @@ class ReaperIntegrationDialog(QDialog):
         self.install_btn.clicked.connect(self._on_install)
         self.uninstall_btn = QPushButton("Uninstall")
         self.uninstall_btn.setObjectName("DangerButton")
-        self.uninstall_btn.clicked.connect(self._on_uninstall)
+        self.uninstall_btn.clicked.connect(lambda: self._on_uninstall())
         close_btn = QPushButton("Close")
         close_btn.clicked.connect(self.accept)
         btns.addWidget(self.install_btn)

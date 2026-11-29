@@ -381,7 +381,9 @@ def install_no_wheel_guard(*widgets: QWidget) -> None:
         w.installEventFilter(_NO_WHEEL_FILTER)
 
 
-def remember_dialog_fields(dialog: QWidget, key: str, fields: dict[str, QWidget], *, size: bool = True) -> None:
+def remember_dialog_fields(
+    dialog: QWidget, key: str, fields: dict[str, QWidget], *, size: bool = True, save_on_close: bool = False
+) -> None:
     """Restores the last-used values of `fields` (and the dialog size) and saves them when the dialog is accepted.
 
     Supports QComboBox (by item text), QCheckBox, QLineEdit. Values that no longer exist (e.g. a deleted
@@ -428,9 +430,10 @@ def remember_dialog_fields(dialog: QWidget, key: str, fields: dict[str, QWidget]
         if size:
             settings.setValue(prefix + "__geometry", dialog.saveGeometry())
 
-    accepted = getattr(dialog, "accepted", None)
-    if accepted is not None:
-        accepted.connect(_save)
+    # Forms save only when confirmed; tool dialogs with a plain "Close" (save_on_close) save on any close.
+    sig = getattr(dialog, "finished" if save_on_close else "accepted", None)
+    if sig is not None:
+        sig.connect(lambda *_a: _save())
 
 
 def attach_search_icon(line_edit: QLineEdit) -> QAction:
@@ -491,8 +494,9 @@ class DCCAssetBrowserWidget(QWidget):
 
 
 class ShortcutsDialog(QDialog):
-    """Keyboard shortcuts reference dialog for Obol Studio."""
+    """Keyboard shortcuts reference dialog for Obol."""
 
+    # Fallback list used when no live table is passed; the main window passes the exact table it registers.
     SHORTCUTS: list[tuple[str, str]] = [
         ("Ctrl+N", "New Project…"),
         ("Ctrl+Shift+P", "Open Project Manager…"),
@@ -502,7 +506,7 @@ class ShortcutsDialog(QDialog):
         ("Ctrl+Shift+S", "REAPER Increment Save"),
         ("Ctrl+I", "Ingest File… (Working / Repo)"),
         ("Ctrl+P", "Publish Deliverable…"),
-        ("Ctrl+D", "Open Active Working File in DCC"),
+        ("Ctrl+D", "Send Selected Media to DCC"),
         ("Ctrl+M", "Open DCC Media Manager…"),
         ("Ctrl+S", "Save Inspector Metadata"),
         ("Ctrl+Shift+C", "Copy Metadata"),
@@ -513,8 +517,10 @@ class ShortcutsDialog(QDialog):
         ("Ctrl+/", "Show Keyboard Shortcuts…"),
     ]
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, parent: Optional[QWidget] = None, shortcuts: Optional[list[tuple[str, str]]] = None) -> None:
         super().__init__(parent)
+        if shortcuts is not None:
+            self.SHORTCUTS = list(shortcuts)
         self.setWindowTitle("Keyboard Shortcuts")
         self.resize(520, 440)
         apply_studio_dark_theme(self)
@@ -523,7 +529,7 @@ class ShortcutsDialog(QDialog):
         layout.setContentsMargins(14, 14, 14, 14)
         layout.setSpacing(10)
 
-        hdr = QLabel("Obol Studio Keyboard Shortcuts")
+        hdr = QLabel("Obol Keyboard Shortcuts")
         hdr.setObjectName("SectionHeader")
         layout.addWidget(hdr)
 

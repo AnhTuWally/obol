@@ -219,7 +219,7 @@ class TestIntegrationsManager(unittest.TestCase):
 
         # Remove binding from UI
         dlg.bindings_table.selectRow(0)
-        dlg._on_remove_selected_binding()
+        dlg._on_remove_selected_binding(confirm=False)
         self.assertEqual(dlg.bindings_table.rowCount(), 0)
 
         # Uninstall without blocking QMessageBox

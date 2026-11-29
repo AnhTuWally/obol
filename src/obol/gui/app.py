@@ -106,8 +106,16 @@ from obol.gui.tokens import (
     DANGER_TEXT,
     ICON_BTN_SIZE,
     ICON_SM,
+    INFO,
+    INFO_PALE,
+    TEXT_BRIGHT,
+    TEXT_DISABLED,
+    TEXT_FAINT,
     TEXT_MUTED,
     TEXT_SECONDARY,
+    TEXT_SUBTLE,
+    TEXT_WHITE,
+    WARNING_PALE,
     WARNING_TEXT,
 )
 from obol.plugins.filmcraft_bridge import FilmCraftBridgeClient
@@ -206,7 +214,7 @@ class ObolMainWindow(QMainWindow):
         self._meta_autosave_timer.setInterval(500)
         self._meta_autosave_timer.timeout.connect(self._on_autosave_timer_fired)
 
-        self.setWindowTitle("Obol — Personal Media Production Pipeline")
+        self.setWindowTitle("Obol")
         self.resize(1240, 760)
         apply_studio_dark_theme(self)
 
@@ -273,7 +281,7 @@ class ObolMainWindow(QMainWindow):
 
         self.projects_mgr_btn = QPushButton("Projects")
         self.projects_mgr_btn.setObjectName("SubtleToolButton")
-        self.projects_mgr_btn.setIcon(get_icon("layers", "#d4d4d8", ICON_SM))
+        self.projects_mgr_btn.setIcon(get_icon("layers", TEXT_SECONDARY, ICON_SM))
         self.projects_mgr_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         self.projects_mgr_btn.setToolTip("Manage, archive, un-archive, or delete projects (Ctrl+Shift+P)")
         self.projects_mgr_btn.clicked.connect(lambda: self.open_projects_and_vault_dialog(expand_storage=False))
@@ -351,7 +359,7 @@ class ObolMainWindow(QMainWindow):
         self.archived_banner_label.setObjectName("ArchivedBannerText")
         self.unarchive_active_btn = QPushButton("Un-archive Project")
         self.unarchive_active_btn.setObjectName("SubtleToolButton")
-        self.unarchive_active_btn.setIcon(get_icon("archive_restore", "#fef3c7", ICON_SM))
+        self.unarchive_active_btn.setIcon(get_icon("archive_restore", WARNING_PALE, ICON_SM))
         self.unarchive_active_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         self.unarchive_active_btn.clicked.connect(self._unarchive_active_project)
         ab_layout.addWidget(self.archived_banner_label, 1)
@@ -470,7 +478,7 @@ class ObolMainWindow(QMainWindow):
         act_c_open.triggered.connect(self._open_active_component_folder)
         act_c_copy = comp_menu.addAction("Copy Component Folder Path")
         act_c_copy.triggered.connect(self._copy_active_component_path)
-        act_c_app = comp_menu.addAction("Customize Icon && Colour…")
+        act_c_app = comp_menu.addAction("Customize Icon && Color…")
         act_c_app.triggered.connect(lambda: self._customize_component_appearance(self.active_component_path) if self.active_component_path else None)
         act_c_cap = comp_menu.addAction("Capture as Component Template…")
         act_c_cap.triggered.connect(lambda: self._capture_component_as_template(self.active_component_path) if self.active_component_path else None)
@@ -510,7 +518,7 @@ class ObolMainWindow(QMainWindow):
         w_top.addWidget(ing_work_btn)
         self.working_vup_btn = QPushButton("Version Up")
         self.working_vup_btn.setObjectName("PrimaryButton")
-        self.working_vup_btn.setIcon(get_icon("version_up", "#ffffff", ICON_SM))
+        self.working_vup_btn.setIcon(get_icon("version_up", TEXT_WHITE, ICON_SM))
         self.working_vup_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         self.working_vup_btn.setToolTip("Create next working/vNNN/ immediately (Ctrl+U)")
         self.working_vup_btn.clicked.connect(lambda: self._action_version_up_working())
@@ -594,7 +602,7 @@ class ObolMainWindow(QMainWindow):
         self.repo_filter_edit.textChanged.connect(self._filter_repo_asset_tree)
         rl_top.addWidget(self.repo_filter_edit, 1)
 
-        new_asset_btn = QPushButton("New Slot")
+        new_asset_btn = QPushButton("New Asset")
         new_asset_btn.setObjectName("SubtleToolButton")
         new_asset_btn.setIcon(get_icon("plus", TEXT_SECONDARY, ICON_SM))
         new_asset_btn.setIconSize(QSize(ICON_SM, ICON_SM))
@@ -602,7 +610,7 @@ class ObolMainWindow(QMainWindow):
         new_asset_btn.clicked.connect(self._action_new_repo_asset)
         ing_new_btn = QPushButton("Ingest…")
         ing_new_btn.setObjectName("PrimaryButton")
-        ing_new_btn.setIcon(get_icon("ingest", "#ffffff", ICON_SM))
+        ing_new_btn.setIcon(get_icon("ingest", TEXT_WHITE, ICON_SM))
         ing_new_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         ing_new_btn.setToolTip("Ingest file(s) into repo/ with provenance & credits (Ctrl+I)")
         ing_new_btn.clicked.connect(self._action_ingest_repo_file)
@@ -696,15 +704,15 @@ class ObolMainWindow(QMainWindow):
         self.pub_filter_edit.textChanged.connect(self._filter_published_deliverable_tree)
         pl_top.addWidget(self.pub_filter_edit, 1)
 
-        new_deliv_btn = QPushButton("New Slot")
+        new_deliv_btn = QPushButton("New Deliverable")
         new_deliv_btn.setObjectName("SubtleToolButton")
         new_deliv_btn.setIcon(get_icon("plus", TEXT_SECONDARY, ICON_SM))
         new_deliv_btn.setIconSize(QSize(ICON_SM, ICON_SM))
-        new_deliv_btn.setToolTip("Create a named Deliverable stream before publishing into it")
+        new_deliv_btn.setToolTip("Create an empty deliverable (e.g. stems) to publish releases into")
         new_deliv_btn.clicked.connect(self._action_new_deliverable)
         pub_btn = QPushButton("Publish…")
         pub_btn.setObjectName("PrimaryButton")
-        pub_btn.setIcon(get_icon("publish", "#ffffff", ICON_SM))
+        pub_btn.setIcon(get_icon("publish", TEXT_WHITE, ICON_SM))
         pub_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         pub_btn.setToolTip("Stage & publish deliverable file(s) (Ctrl+P)")
         pub_btn.clicked.connect(self._action_publish_deliverable)
@@ -896,7 +904,7 @@ class ObolMainWindow(QMainWindow):
         # Action-First Primary Controls
         self.launch_btn = QPushButton("Launch Working File")
         self.launch_btn.setObjectName("PrimaryButton")
-        self.launch_btn.setIcon(get_icon("play", "#ffffff"))
+        self.launch_btn.setIcon(get_icon("play", TEXT_WHITE))
         self.launch_btn.setIconSize(QSize(13, 13))
         self.launch_btn.clicked.connect(self._action_primary_open)
         p3_layout.addWidget(self.launch_btn)
@@ -1091,13 +1099,13 @@ class ObolMainWindow(QMainWindow):
         folder_row.setSpacing(6)
         self.open_explorer_btn = QPushButton("Folder")
         self.open_explorer_btn.setObjectName("SubtleToolButton")
-        self.open_explorer_btn.setIcon(get_icon("folder", "#d4d4d8"))
+        self.open_explorer_btn.setIcon(get_icon("folder", TEXT_SECONDARY))
         self.open_explorer_btn.setIconSize(QSize(13, 13))
         self.open_explorer_btn.setToolTip("Open the selected item's folder in OS Explorer")
         self.open_explorer_btn.clicked.connect(self._action_open_in_explorer)
         self.copy_path_btn = QPushButton("Copy Path")
         self.copy_path_btn.setObjectName("SubtleToolButton")
-        self.copy_path_btn.setIcon(get_icon("copy", "#d4d4d8"))
+        self.copy_path_btn.setIcon(get_icon("copy", TEXT_SECONDARY))
         self.copy_path_btn.setIconSize(QSize(13, 13))
         self.copy_path_btn.setToolTip("Copy the selected item's full path to clipboard")
         self.copy_path_btn.clicked.connect(self._action_copy_selected_path)
@@ -1235,7 +1243,7 @@ class ObolMainWindow(QMainWindow):
         btns = QHBoxLayout()
         create_btn = QPushButton("New Project…")
         create_btn.setObjectName("PrimaryButton")
-        create_btn.setIcon(get_icon("plus", "#ffffff", ICON_SM))
+        create_btn.setIcon(get_icon("plus", TEXT_WHITE, ICON_SM))
         create_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         create_btn.clicked.connect(self.open_new_project_wizard)
         reg_btn = QPushButton("Register Existing Project Folder…")
@@ -1355,23 +1363,35 @@ class ObolMainWindow(QMainWindow):
                 return res
         return None
 
+    def _shortcut_table(self) -> list[tuple[str, str, Callable[[], Any]]]:
+        """Single source of truth for window shortcuts: registered by _install_shortcuts and shown in Ctrl+/."""
+        return [
+            ("Ctrl+N", "New Project…", self.open_new_project_wizard),
+            ("Ctrl+Shift+P", "Open Project Manager…", lambda: self.open_projects_and_vault_dialog(expand_storage=False)),
+            ("Ctrl+Shift+N", "Add Component…", self._prompt_add_component),
+            ("Ctrl+U", "Version Up Working (Snapshot .drp for Resolve)", lambda: self._action_version_up_working()),
+            ("Ctrl+Shift+S", "REAPER Increment Save", self._shortcut_reaper_increment_save),
+            ("Ctrl+I", "Ingest… (Working / Repo) or Publish… (Published tab)", self._action_context_ingest),
+            ("Ctrl+P", "Publish Deliverable…", self._action_publish_deliverable),
+            ("Ctrl+D", "Send Selected Media to DCC", self._action_send_selected_to_active_dcc),
+            ("Ctrl+M", "Open DCC Media Manager…", lambda: self._action_open_dcc_media_manager()),
+            ("Ctrl+S", "Save Inspector Metadata", lambda: self._save_inspector_metadata(silent_refresh=False)),
+            ("Ctrl+Shift+C", "Copy Metadata", self._action_copy_metadata),
+            ("Ctrl+Shift+V", "Paste Metadata", lambda: self._action_paste_metadata(merge=False)),
+            ("Ctrl+F", "Focus Active Search Filter", self._focus_active_filter),
+            ("F5", "Refresh (rescan disk)", self._action_refresh_and_reconcile),
+            ("Delete", "Delete Selected Item", self._action_delete_focused_widget),
+            ("Ctrl+/", "Show Keyboard Shortcuts…", self.open_shortcuts_dialog),
+        ]
+
+    _WIDGET_SHORTCUT_HELP: list[tuple[str, str]] = [
+        ("Alt+Up / Alt+Down", "Reorder Selected Component / Group (component tree)"),
+        ("Double-click", "Open version / latest asset / release folder"),
+    ]
+
     def _install_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+N"), self, activated=self.open_new_project_wizard)
-        QShortcut(QKeySequence("Ctrl+Shift+P"), self, activated=lambda: self.open_projects_and_vault_dialog(expand_storage=False))
-        QShortcut(QKeySequence("Ctrl+Shift+N"), self, activated=self._prompt_add_component)
-        QShortcut(QKeySequence("Ctrl+U"), self, activated=lambda: self._action_version_up_working())
-        QShortcut(QKeySequence("Ctrl+Shift+S"), self, activated=self._shortcut_reaper_increment_save)
-        QShortcut(QKeySequence("Ctrl+I"), self, activated=self._action_context_ingest)
-        QShortcut(QKeySequence("Ctrl+P"), self, activated=self._action_publish_deliverable)
-        QShortcut(QKeySequence("Ctrl+D"), self, activated=self._action_send_selected_to_active_dcc)
-        QShortcut(QKeySequence("Ctrl+M"), self, activated=lambda: self._action_open_dcc_media_manager())
-        QShortcut(QKeySequence("Ctrl+S"), self, activated=lambda: self._save_inspector_metadata(silent_refresh=False))
-        QShortcut(QKeySequence("Ctrl+Shift+C"), self, activated=self._action_copy_metadata)
-        QShortcut(QKeySequence("Ctrl+Shift+V"), self, activated=lambda: self._action_paste_metadata(merge=False))
-        QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_active_filter)
-        QShortcut(QKeySequence("F5"), self, activated=self._action_refresh_and_reconcile)
-        QShortcut(QKeySequence("Delete"), self, activated=self._action_delete_focused_widget)
-        QShortcut(QKeySequence("Ctrl+/"), self, activated=self.open_shortcuts_dialog)
+        for keys, _desc, callback in self._shortcut_table():
+            QShortcut(QKeySequence(keys), self, activated=callback)
         sc_up = QShortcut(QKeySequence("Alt+Up"), self.component_tree, activated=self._shortcut_move_component_up)
         sc_up.setContext(Qt.ShortcutContext.WidgetShortcut)
         sc_down = QShortcut(QKeySequence("Alt+Down"), self.component_tree, activated=self._shortcut_move_component_down)
@@ -1388,7 +1408,9 @@ class ObolMainWindow(QMainWindow):
         self._action_reaper_increment_save()
 
     def open_shortcuts_dialog(self) -> None:
-        dlg = ShortcutsDialog(self)
+        dlg = ShortcutsDialog(
+            self, shortcuts=[(k, d) for k, d, _cb in self._shortcut_table()] + self._WIDGET_SHORTCUT_HELP
+        )
         dlg.exec()
 
     def _focus_active_filter(self) -> None:
@@ -1666,7 +1688,7 @@ class ObolMainWindow(QMainWindow):
     def _update_fast_drop_button(self) -> None:
         on = self.hub.config.fast_drop
         self.fast_drop_btn.setText("Fast Drop: ON" if on else "Fast Drop: OFF")
-        self.fast_drop_btn.setIcon(get_icon("bolt", "#fde68a" if on else "#8e8e98"))
+        self.fast_drop_btn.setIcon(get_icon("bolt", WARNING_TEXT if on else TEXT_FAINT))
         self.fast_drop_btn.setObjectName("FastDropActive" if on else "GhostButton")
         _repolish(self.fast_drop_btn)
 
@@ -1842,7 +1864,7 @@ class ObolMainWindow(QMainWindow):
                 font = g_item.font(0)
                 font.setBold(True)
                 g_item.setFont(0, font)
-                g_item.setForeground(0, QColor("#a1a1aa"))
+                g_item.setForeground(0, QColor(TEXT_SUBTLE))
                 group_cache[prefix] = g_item
             parent = group_cache[prefix]
         return parent, parts[-1]
@@ -1921,7 +1943,7 @@ class ObolMainWindow(QMainWindow):
                     font = g_item.font(0)
                     font.setBold(True)
                     g_item.setFont(0, font)
-                    g_item.setForeground(0, QColor("#a1a1aa"))
+                    g_item.setForeground(0, QColor(TEXT_SUBTLE))
                     g_style = proj_cfg.group_styles.get(path, {})
                     g_icon_spec = str(g_style.get("icon", "") or "")
                     g_color = str(g_style.get("color", "") or "")
@@ -1947,7 +1969,7 @@ class ObolMainWindow(QMainWindow):
                     item.setData(0, ICON_ROLE, snap.icon)
                     item.setIcon(0, self._resolve_component_tree_icon(path, snap))
                     item.setFont(1, self._mono_font)
-                    item.setForeground(1, QColor("#71717a"))
+                    item.setForeground(1, QColor(TEXT_DISABLED))
                     item.setToolTip(0, path)
                     if first_item is None or path == self.active_component_path:
                         first_item = item
@@ -2430,9 +2452,9 @@ class ObolMainWindow(QMainWindow):
                 item.setIcon(0, get_icon("lock", TEXT_MUTED, ICON_SM))
             item.setData(0, Qt.ItemDataRole.UserRole, w.version)
             item.setFont(0, self._mono_font)
-            item.setForeground(0, QColor("#93c5fd" if is_latest else "#e4e4e7"))
-            item.setForeground(2, QColor("#8e8e98"))
-            item.setForeground(3, QColor("#a1a1aa"))
+            item.setForeground(0, QColor(INFO if is_latest else TEXT_BRIGHT))
+            item.setForeground(2, QColor(TEXT_FAINT))
+            item.setForeground(3, QColor(TEXT_SUBTLE))
             item.setToolTip(0, f"{w.folder_rel}/{Path(w.primary_file).name}")
             if selected_w_item is None or w.version == prev_working_ver:
                 selected_w_item = item
@@ -2457,8 +2479,8 @@ class ObolMainWindow(QMainWindow):
             aitem.setData(0, Qt.ItemDataRole.UserRole, apath)
             aitem.setData(0, Qt.ItemDataRole.UserRole + 1, "repo_asset")
             aitem.setFont(1, self._mono_font)
-            aitem.setForeground(1, QColor("#8e8e98"))
-            aitem.setForeground(2, QColor("#8e8e98"))
+            aitem.setForeground(1, QColor(TEXT_FAINT))
+            aitem.setForeground(2, QColor(TEXT_FAINT))
             aitem.setToolTip(0, f"repo/{apath}/")
             if first_asset_item is None or apath == self.selected_repo_asset_path:
                 first_asset_item = aitem
@@ -2493,7 +2515,7 @@ class ObolMainWindow(QMainWindow):
             ditem.setData(0, Qt.ItemDataRole.UserRole, dpath)
             ditem.setData(0, Qt.ItemDataRole.UserRole + 1, "deliverable")
             ditem.setFont(1, self._mono_font)
-            ditem.setForeground(1, QColor("#8e8e98"))
+            ditem.setForeground(1, QColor(TEXT_FAINT))
             ditem.setToolTip(0, f"published/{dpath}/")
             if first_deliv_item is None or dpath == self.selected_deliverable_path:
                 first_deliv_item = ditem
@@ -2503,7 +2525,7 @@ class ObolMainWindow(QMainWindow):
             litem.setData(0, Qt.ItemDataRole.UserRole, "__legacy__")
             litem.setData(0, Qt.ItemDataRole.UserRole + 1, "deliverable")
             litem.setFont(1, self._mono_font)
-            litem.setForeground(1, QColor("#8e8e98"))
+            litem.setForeground(1, QColor(TEXT_FAINT))
             if first_deliv_item is None or self.selected_deliverable_path == "__legacy__":
                 first_deliv_item = litem
         self.published_deliverable_tree.expandAll()
@@ -2579,8 +2601,8 @@ class ObolMainWindow(QMainWindow):
             item.setData(0, Qt.ItemDataRole.UserRole, rv.version)
             item.setFont(0, self._mono_font)
             item.setFont(2, self._mono_font)
-            item.setForeground(2, QColor("#8e8e98"))
-            item.setForeground(3, QColor("#a1a1aa"))
+            item.setForeground(2, QColor(TEXT_FAINT))
+            item.setForeground(3, QColor(TEXT_SUBTLE))
             self.repo_version_list.addTopLevelItem(item)
         self.repo_version_list.blockSignals(False)
         if self.repo_version_list.count() > 0:
@@ -2666,9 +2688,9 @@ class ObolMainWindow(QMainWindow):
                 [f"{pv.version_label}/ ({len(pv.files)} file{'s' if len(pv.files) != 1 else ''})", type_badges, src_str, pv.comment],
             )
             ver_item.setData(0, Qt.ItemDataRole.UserRole, ("version", dpath, pv.version))
-            ver_item.setForeground(1, QColor("#93c5fd"))
-            ver_item.setForeground(2, QColor("#8e8e98"))
-            ver_item.setForeground(3, QColor("#a1a1aa"))
+            ver_item.setForeground(1, QColor(INFO))
+            ver_item.setForeground(2, QColor(TEXT_FAINT))
+            ver_item.setForeground(3, QColor(TEXT_SUBTLE))
             if first_ver_item is None:
                 first_ver_item = ver_item
             for tf in pv.files:
@@ -2679,8 +2701,8 @@ class ObolMainWindow(QMainWindow):
                 )
                 child.setData(0, Qt.ItemDataRole.UserRole, ("file", dpath, pv.version, tf.rel_path))
                 child.setFont(2, self._mono_font)
-                child.setForeground(1, QColor("#8e8e98"))
-                child.setForeground(2, QColor("#8e8e98"))
+                child.setForeground(1, QColor(TEXT_FAINT))
+                child.setForeground(2, QColor(TEXT_FAINT))
         self.published_version_tree.expandAll()
         self.published_version_tree.blockSignals(False)
         if first_ver_item is not None:
@@ -3089,7 +3111,7 @@ class ObolMainWindow(QMainWindow):
             self.launch_btn.setIconSize(QSize(18, 18))
             self.launch_btn.setToolTip(f"Launches in {prof.display_name}" if prof else "")
         else:
-            self.launch_btn.setIcon(get_icon("play", "#ffffff"))
+            self.launch_btn.setIcon(get_icon("play", TEXT_WHITE))
             self.launch_btn.setIconSize(QSize(13, 13))
             self.launch_btn.setToolTip("")
 
@@ -4036,6 +4058,7 @@ class ObolMainWindow(QMainWindow):
             default_deliverable=default_deliverable,
             default_working_version=default_working_version,
             default_target_version=default_target_version,
+            software=self.active_snapshot.software,
         )
         if dlg.exec() == PublishDeliverableDialog.DialogCode.Accepted:
             vals = dlg.get_values()
@@ -4428,10 +4451,10 @@ class ObolMainWindow(QMainWindow):
             count_txt = f" {len(paths)} Files" if len(paths) > 1 else ""
             if sel_mode.is_update_action:
                 self.dcc_send_btn.setText(f"Update in {active.target.display_name}")
-                self.dcc_send_btn.setIcon(get_icon("refresh", "#dbeafe" if can_send else TEXT_SECONDARY, ICON_SM))
+                self.dcc_send_btn.setIcon(get_icon("refresh", INFO_PALE if can_send else TEXT_SECONDARY, ICON_SM))
             else:
                 self.dcc_send_btn.setText(f"Send{count_txt} to {active.target.display_name}")
-                self.dcc_send_btn.setIcon(get_icon("send", "#dbeafe" if can_send else TEXT_SECONDARY, ICON_SM))
+                self.dcc_send_btn.setIcon(get_icon("send", INFO_PALE if can_send else TEXT_SECONDARY, ICON_SM))
             desired_obj = "AccentOutlineButton" if can_send else ""
             if self.dcc_send_btn.objectName() != desired_obj:
                 self.dcc_send_btn.setObjectName(desired_obj)
@@ -5525,7 +5548,7 @@ class ObolMainWindow(QMainWindow):
         raw_path = str(item.data(0, PATH_ROLE) or "")
         if kind == "group":
             act_add = menu.addAction(f"+ Add Component in '{raw_path}/'…")
-            act_custom = menu.addAction("Customize Icon && Colour…")
+            act_custom = menu.addAction("Customize Icon && Color…")
             act_custom.setIcon(get_icon("palette", TEXT_SECONDARY, ICON_SM))
             menu.addSeparator()
             act_up = menu.addAction("Move Up\tAlt+Up")
@@ -5549,7 +5572,7 @@ class ObolMainWindow(QMainWindow):
                 open_folder_in_os(self.active_project_root / raw_path)
             return
 
-        act_custom = menu.addAction("Customize Icon && Colour…")
+        act_custom = menu.addAction("Customize Icon && Color…")
         act_custom.setIcon(get_icon("palette", TEXT_SECONDARY, ICON_SM))
         menu.addSeparator()
         act_up = menu.addAction("Move Up\tAlt+Up")
@@ -5704,7 +5727,7 @@ class ObolMainWindow(QMainWindow):
         act_merge_meta = menu.addAction("Merge Metadata (Fill Blank / Add Custom)")
         act_merge_meta.setEnabled(bool(copied))
         menu.addSeparator()
-        act_del = menu.addAction("Delete Named Repo Asset…")
+        act_del = menu.addAction("Delete Repo Asset…")
         chosen = menu.exec(self.repo_asset_tree.viewport().mapToGlobal(pos))
         if chosen == act_open_latest:
             self._on_repo_asset_double_clicked(item, 0)
@@ -5778,7 +5801,7 @@ class ObolMainWindow(QMainWindow):
         act_pub = menu.addAction("+ Publish New Release…")
         act_exp = menu.addAction("Open Deliverable Folder in Explorer")
         menu.addSeparator()
-        act_del = menu.addAction("Delete Named Deliverable…")
+        act_del = menu.addAction("Delete Deliverable…")
         chosen = menu.exec(self.published_deliverable_tree.viewport().mapToGlobal(pos))
         if chosen == act_pub:
             self._action_publish_deliverable()

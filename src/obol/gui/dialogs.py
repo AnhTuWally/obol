@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from obol.core.models import default_deliverables_for
 from obol.core.hub import ObolHub
 from obol.core.models import (
     FilePresence,
@@ -66,7 +67,17 @@ from obol.gui.drop_widgets import DropTableWidget, extract_local_drop_paths
 from obol.gui.icons import get_icon
 from obol.gui.metadata_widgets import CustomMetadataEditor
 from obol.gui.software_icons import get_software_icon, resolve_software_icon
-from obol.gui.tokens import ACCENT_LIGHT, ICON_BTN_SIZE, ICON_SM, TEXT_MUTED, TEXT_SECONDARY, WARNING_BG, WARNING_TEXT
+from obol.gui.tokens import (
+    ACCENT_LIGHT,
+    ERROR_TEXT,
+    ICON_BTN_SIZE,
+    ICON_SM,
+    TEXT_MUTED,
+    TEXT_SECONDARY,
+    TEXT_WHITE,
+    WARNING_BG,
+    WARNING_TEXT,
+)
 
 
 class SmartIngestDialog(QDialog):
@@ -234,7 +245,7 @@ class SmartIngestDialog(QDialog):
         form.addRow("URL:", self.url_edit)
         form.addRow("License / Usage Rights:", self.license_combo)
         form.addRow("Tags:", self.tags_edit)
-        form.addRow("Version Comment:", self.comment_edit)
+        form.addRow("Note:", self.comment_edit)
         layout.addLayout(form)
 
         self.custom_meta_editor = CustomMetadataEditor(self, hidden_keys={"seed_template"})
@@ -479,7 +490,7 @@ class NewProjectWizardDialog(QDialog):
         edit_tpl_inline_btn = QPushButton("Configure Templates…")
         edit_tpl_inline_btn.setObjectName("SubtleToolButton")
         edit_tpl_inline_btn.setToolTip("Open the 3-Tier Template Manager to create, edit, or import templates")
-        edit_tpl_inline_btn.clicked.connect(self._open_template_manager)
+        edit_tpl_inline_btn.clicked.connect(lambda: self._open_template_manager())
         proj_tpl_row.addWidget(edit_tpl_inline_btn)
 
         self.tpl_desc_label = QLabel("")
@@ -881,7 +892,7 @@ class AddComponentDialog(QDialog):
         app_row = QHBoxLayout()
         app_row.setContentsMargins(0, 0, 0, 0)
         app_row.setSpacing(6)
-        self.appearance_summary_btn = QPushButton("Default (No Icon / Colour)")
+        self.appearance_summary_btn = QPushButton("Default (No Icon / Color)")
         self.appearance_summary_btn.setObjectName("SubtleToolButton")
         self.appearance_summary_btn.clicked.connect(self._pick_appearance)
         app_row.addWidget(self.appearance_summary_btn, 1)
@@ -1010,7 +1021,7 @@ class AddComponentDialog(QDialog):
                 parts.append("App Icon" if self._chosen_icon == "@app" else self._chosen_icon)
             if self._chosen_color:
                 parts.append(self._chosen_color)
-            self.appearance_summary_btn.setText(" • ".join(parts) if parts else "Default (No Icon / Colour)")
+            self.appearance_summary_btn.setText(" • ".join(parts) if parts else "Default (No Icon / Color)")
 
     def _validate_and_accept(self) -> None:
         cleaned = self.path_edit.text().strip().strip("/")
@@ -1047,7 +1058,7 @@ class SoftwareSettingsDialog(QDialog):
     def __init__(self, parent: Optional[QWidget], hub: ObolHub) -> None:
         super().__init__(parent)
         self.hub = hub
-        self.setWindowTitle("Software Integrations & Version-Up Strategies")
+        self.setWindowTitle("Software Profiles")
         self.resize(720, 410)
 
         layout = QHBoxLayout(self)
@@ -1370,7 +1381,7 @@ class ProjectAndVaultManagerDialog(QDialog):
 
         self.open_proj_btn = QPushButton("Open Project")
         self.open_proj_btn.setObjectName("PrimaryButton")
-        self.open_proj_btn.setIcon(get_icon("external_link", "#ffffff", ICON_SM))
+        self.open_proj_btn.setIcon(get_icon("external_link", TEXT_WHITE, ICON_SM))
         self.open_proj_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         self.open_proj_btn.clicked.connect(self._open_selected_project)
         action_bar.addWidget(self.open_proj_btn)
@@ -1407,7 +1418,7 @@ class ProjectAndVaultManagerDialog(QDialog):
 
         self.delete_proj_btn = QPushButton("Delete…")
         self.delete_proj_btn.setObjectName("DangerButton")
-        self.delete_proj_btn.setIcon(get_icon("trash", "#fecaca", ICON_SM))
+        self.delete_proj_btn.setIcon(get_icon("trash", ERROR_TEXT, ICON_SM))
         self.delete_proj_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         self.delete_proj_btn.clicked.connect(self._delete_selected_project)
         action_bar.addWidget(self.delete_proj_btn)
@@ -1472,7 +1483,7 @@ class ProjectAndVaultManagerDialog(QDialog):
         # Footer
         new_proj_btn = QPushButton("New Project…")
         new_proj_btn.setObjectName("PrimaryButton")
-        new_proj_btn.setIcon(get_icon("plus", "#ffffff", ICON_SM))
+        new_proj_btn.setIcon(get_icon("plus", TEXT_WHITE, ICON_SM))
         new_proj_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         new_proj_btn.clicked.connect(self._create_new_project_from_manager)
         reg_proj_btn = QPushButton("Register Existing Folder…")
@@ -1805,7 +1816,15 @@ class ProjectAndVaultManagerDialog(QDialog):
         else:
             self.feedback_banner.set_feedback(f"✓ Restored '{entry.name}' to Active projects", "ok")
 
-    def _archive_and_offload_proj(self, name: str) -> None:
+    def _archive_and_offload_proj(self, name: str, confirm: bool = True) -> None:
+        if confirm and not confirm_destructive_action(
+            self,
+            "Archive & Offload",
+            f"Archive '{name}' and remove its local media after uploading to the Vault?",
+            confirm_label="Archive && Offload",
+            informative_text="Local copies are deleted once the Vault copy is written. You can Check Out later.",
+        ):
+            return
         self.hub.archive_project(name)
         self._push_proj(name, evict=True)
 
@@ -2151,7 +2170,7 @@ class SaveSeedTemplateDialog(QDialog):
         form.addRow("Target Scope:", self.scope_combo)
         form.addRow("Template Name:", self.template_name_combo)
         form.addRow("Target Version:", self.next_version_label)
-        form.addRow("Version Note:", self.comment_edit)
+        form.addRow("Note:", self.comment_edit)
         form.addRow("Tags:", self.tags_edit)
         form.addRow("", self.set_default_tpl_chk)
         form.addRow("", self.pin_version_chk)
@@ -2302,7 +2321,9 @@ class TemplateManagerDialog(QDialog):
         pt_cap_btn = QPushButton("Capture Active Project")
         pt_cap_btn.clicked.connect(self._capture_active_project)
         pt_del_btn = QPushButton("Delete")
-        pt_del_btn.clicked.connect(self._delete_project_template)
+        pt_del_btn.setObjectName("DangerButton")
+        pt_del_btn.clicked.connect(lambda: self._delete_project_template())
+        self._pt_del_btn = pt_del_btn
         tp_btns.addWidget(pt_save_btn)
         tp_btns.addWidget(pt_cap_btn)
         tp_btns.addWidget(pt_del_btn)
@@ -2342,7 +2363,8 @@ class TemplateManagerDialog(QDialog):
         tt_cap_btn = QPushButton("Capture Active Component")
         tt_cap_btn.clicked.connect(self._capture_active_component)
         tt_del_btn = QPushButton("Delete")
-        tt_del_btn.clicked.connect(self._delete_task_template)
+        tt_del_btn.setObjectName("DangerButton")
+        tt_del_btn.clicked.connect(lambda: self._delete_task_template())
         tt_btns.addWidget(tt_save_btn)
         tt_btns.addWidget(tt_cap_btn)
         tt_btns.addWidget(tt_del_btn)
@@ -2416,7 +2438,7 @@ class TemplateManagerDialog(QDialog):
         self.seed_inherit_btn.clicked.connect(self._seed_clear_default_stream)
         self.seed_del_stream_btn = QPushButton("Delete")
         self.seed_del_stream_btn.setObjectName("DangerButton")
-        self.seed_del_stream_btn.clicked.connect(self._seed_delete_stream)
+        self.seed_del_stream_btn.clicked.connect(lambda: self._seed_delete_stream())
         stream_btns_bot.addWidget(self.seed_inherit_btn)
         stream_btns_bot.addWidget(self.seed_del_stream_btn)
         stream_layout.addLayout(stream_btns_bot)
@@ -2462,13 +2484,13 @@ class TemplateManagerDialog(QDialog):
         seed_more_menu = QMenu(seed_more_btn)
         act_s_open = seed_more_menu.addAction("Open in App")
         act_s_open.triggered.connect(self._seed_open_selected_version)
-        act_s_note = seed_more_menu.addAction("Edit Version Note…")
+        act_s_note = seed_more_menu.addAction("Edit Note…")
         act_s_note.triggered.connect(self._seed_edit_version_note)
         act_s_dir = seed_more_menu.addAction("Open Scope Folder")
         act_s_dir.triggered.connect(self._seed_open_scope_folder)
         seed_more_menu.addSeparator()
         act_s_del = seed_more_menu.addAction("Delete Version")
-        act_s_del.triggered.connect(self._seed_delete_version)
+        act_s_del.triggered.connect(lambda: self._seed_delete_version())
         seed_more_btn.setMenu(seed_more_menu)
 
         ver_btns.addWidget(self.seed_vup_open_btn)
@@ -2501,7 +2523,7 @@ class TemplateManagerDialog(QDialog):
         mig_seed_btn = QPushButton("Migrate to Versioned Seed…")
         mig_seed_btn.clicked.connect(self._migrate_selected_legacy_seed)
         del_seed_btn = QPushButton("Delete Selected Seed File")
-        del_seed_btn.clicked.connect(self._delete_selected_seed_file)
+        del_seed_btn.clicked.connect(lambda: self._delete_selected_seed_file())
         tf_btns.addWidget(imp_seed_btn)
         tf_btns.addWidget(edit_seed_btn)
         tf_btns.addWidget(mig_seed_btn)
@@ -3325,7 +3347,7 @@ class IngestWorkingDialog(QDialog):
 
         form.addRow("", self.rename_chk)
         form.addRow("Transfer Mode:", self.copy_mode_combo)
-        form.addRow("Version Note:", self.comment_edit)
+        form.addRow("Note:", self.comment_edit)
         form.addRow("Tags:", self.tags_edit)
         layout.addLayout(form)
 
@@ -3362,8 +3384,10 @@ class PublishDeliverableDialog(QDialog):
         default_deliverable: str = "main",
         default_working_version: Optional[int] = None,
         default_target_version: Optional[int] = None,
+        software: str = "",
     ) -> None:
         super().__init__(parent)
+        self._software = software
         self.component_leaf = component_leaf
         self.existing_deliverables = {k: list(v) for k, v in existing_deliverables.items()}
         self.publish_formats = [f.lower() if f.startswith(".") else f".{f.lower()}" for f in (publish_formats or [])]
@@ -3377,7 +3401,8 @@ class PublishDeliverableDialog(QDialog):
         top_form = QFormLayout()
         self.deliverable_combo = QComboBox()
         self.deliverable_combo.setEditable(True)
-        names = sorted(set(["main"] + list(self.existing_deliverables.keys())))
+        suggested = default_deliverables_for(self._software)
+        names = suggested + sorted(set(self.existing_deliverables.keys()) - set(suggested))
         for n in names:
             self.deliverable_combo.addItem(n)
         self.deliverable_combo.setCurrentText(default_deliverable or "main")
@@ -3396,7 +3421,7 @@ class PublishDeliverableDialog(QDialog):
 
         top_form.addRow("Deliverable Name:", self.deliverable_combo)
         top_form.addRow("Source Working Version:", self.working_ver_combo)
-        top_form.addRow("Target Release Version:", self.target_ver_combo)
+        top_form.addRow("Target Version:", self.target_ver_combo)
         layout.addLayout(top_form)
 
         # Format chips row
@@ -3448,7 +3473,7 @@ class PublishDeliverableDialog(QDialog):
         self.comment_edit.setPlaceholderText("Release notes (e.g. Master WAV + MIDI stems)")
         self.tags_edit = QLineEdit()
         self.tags_edit.setPlaceholderText("comma-separated tags (optional)")
-        bottom_form.addRow("Publish Note:", self.comment_edit)
+        bottom_form.addRow("Note:", self.comment_edit)
         bottom_form.addRow("Tags:", self.tags_edit)
         layout.addLayout(bottom_form)
 

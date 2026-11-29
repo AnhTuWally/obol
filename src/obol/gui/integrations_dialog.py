@@ -49,6 +49,7 @@ from obol.gui.tokens import (
     SUCCESS,
     TEXT_DISABLED,
     TEXT_SECONDARY,
+    TEXT_SUBTLE,
     WARNING,
 )
 from obol.plugins.integrations import DCCIntegrationManager, DCCIntegrationReport
@@ -276,7 +277,7 @@ class IntegrationsManagerDialog(QDialog):
         tb_layout = QVBoxLayout(tab_bindings)
         tb_info = QLabel(
             "Remembered mappings between DaVinci Resolve project names and Obol components "
-            "(used automatically by Export & Open Obol Studio scripts):"
+            "(used automatically by Export & Open Obol scripts):"
         )
         tb_info.setObjectName("MutedText")
         tb_info.setWordWrap(True)
@@ -296,7 +297,7 @@ class IntegrationsManagerDialog(QDialog):
         tb_btns.addStretch()
         self.remove_binding_btn = QPushButton("Remove Selected Binding")
         self.remove_binding_btn.setObjectName("DangerButton")
-        self.remove_binding_btn.clicked.connect(self._on_remove_selected_binding)
+        self.remove_binding_btn.clicked.connect(lambda: self._on_remove_selected_binding())
         tb_btns.addWidget(self.remove_binding_btn)
         tb_layout.addLayout(tb_btns)
         self.detail_tabs.addTab(tab_bindings, "Project Bindings")
@@ -334,7 +335,7 @@ class IntegrationsManagerDialog(QDialog):
         self.dcc_list.clear()
         chosen_item: Optional[QTreeWidgetItem] = None
         for rep in reports:
-            badge_txt, badge_color, _ = _STATE_DISPLAY.get(rep.overall_state, ("Unknown", "#a1a1aa", "StatusPillLocal"))
+            badge_txt, badge_color, _ = _STATE_DISPLAY.get(rep.overall_state, ("Unknown", TEXT_SUBTLE, "StatusPillLocal"))
             it = QTreeWidgetItem(self.dcc_list, [rep.display_name, badge_txt])
             it.setData(0, Qt.ItemDataRole.UserRole, rep.key)
             it.setForeground(1, QColor(badge_color))
@@ -361,7 +362,7 @@ class IntegrationsManagerDialog(QDialog):
         self.detail_title.setText(rep.display_name)
         self.detail_tagline.setText(rep.tagline)
 
-        badge_txt, _, pill_obj = _STATE_DISPLAY.get(rep.overall_state, ("Offline", "#a1a1aa", "StatusPillLocal"))
+        badge_txt, _, pill_obj = _STATE_DISPLAY.get(rep.overall_state, ("Offline", TEXT_SUBTLE, "StatusPillLocal"))
         self.detail_status_pill.setText(badge_txt)
         self.detail_status_pill.setObjectName(pill_obj)
         repolish(self.detail_status_pill)
@@ -382,7 +383,7 @@ class IntegrationsManagerDialog(QDialog):
         for chk in rep.checks:
             row = self.health_table.rowCount()
             self.health_table.insertRow(row)
-            sym, color = _CHECK_BADGES.get(chk.state, ("•", "#a1a1aa"))
+            sym, color = _CHECK_BADGES.get(chk.state, ("•", TEXT_SUBTLE))
             s_it = QTableWidgetItem(sym)
             s_it.setForeground(QColor(color))
             s_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -544,7 +545,7 @@ class IntegrationsManagerDialog(QDialog):
         self._refresh_reports(select_key=self._current_key)
         self.set_feedback(msg, "info" if ok else "warn")
 
-    def _on_remove_selected_binding(self) -> None:
+    def _on_remove_selected_binding(self, confirm: bool = True) -> None:
         row = self.bindings_table.currentRow()
         if row < 0:
             return
@@ -552,6 +553,14 @@ class IntegrationsManagerDialog(QDialog):
         if not item:
             return
         rproj = item.text()
+        if confirm and not confirm_destructive_action(
+            self,
+            "Remove Resolve Binding",
+            f"Remove the binding between Resolve project '{rproj}' and its Obol component?",
+            confirm_label="Remove Binding",
+            informative_text="Resolve scripts will no longer know which component this project publishes to.",
+        ):
+            return
         if ResolveBridgeClient(self.hub, allow_studio_api=False).remove_project_binding(rproj):
             self._refresh_reports(select_key="resolve")
             self.set_feedback(f"✓ Removed Resolve binding for '{rproj}'.", "info")
