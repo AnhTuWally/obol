@@ -9,6 +9,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -582,7 +583,7 @@ class TestResolveIntegration(unittest.TestCase):
         )
         self.assertGreaterEqual(d_imp.asset_tree.topLevelItemCount(), 2)
         self.assertEqual(d_imp.updates_table.rowCount(), 1)
-        self.assertEqual(d_imp.updates_table.item(0, 5).text(), "Update Available")
+        self.assertTrue(d_imp.updates_table.item(0, 7).text().startswith("Update Available"))
 
         # Select an importable file and confirm result JSON is written
         d_imp.asset_tree.topLevelItem(0).setSelected(True)
@@ -592,6 +593,25 @@ class TestResolveIntegration(unittest.TestCase):
         self.assertEqual(imp_plan["action"], "import_media")
         self.assertTrue(imp_plan["params"]["file_paths"])
         d_imp.close()
+
+        # Version updates in script mode return a replacement plan instead of calling Resolve
+        res_upd_file = self.root / "upd_result.json"
+        d_upd = ResolveImportDialog(
+            None,
+            self.hub,
+            self.ws,
+            self.bridge,
+            context_data=ctx_data,
+            result_file=res_upd_file,
+            default_project="gui_dvr",
+            default_component="finish",
+        )
+        with patch.object(self.bridge, "replace_media_pool_clips", side_effect=AssertionError("must not call Resolve")):
+            d_upd._on_apply_updates()
+        upd_plan = json.loads(res_upd_file.read_text(encoding="utf-8"))
+        self.assertEqual(upd_plan["action"], "replace_media_pool_clips")
+        self.assertIn(str(mix_v1_path), upd_plan["params"]["replacements"])
+        d_upd.close()
 
         # Test ResolveExportPublishDialog in result_file mode
         res_pub_file = self.root / "pub_result.json"

@@ -595,7 +595,7 @@ class TestReaperIntegration(unittest.TestCase):
             dlg = ReaperImportDialog(None, self.hub, self.ws, self.bridge, active_rpp=str(rpp_v1), initial_tab=1)
             self.assertEqual(dlg.tabs.currentIndex(), 1)
             self.assertEqual(dlg.updates_table.rowCount(), 3)
-            combo0 = dlg.updates_table.cellWidget(0, 5)
+            combo0 = dlg.updates_table.cellWidget(0, 6)
             self.assertIsInstance(combo0, QComboBox)
             assert isinstance(combo0, QComboBox)
             self.assertEqual(combo0.count(), 2)

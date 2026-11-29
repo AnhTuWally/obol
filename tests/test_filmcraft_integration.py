@@ -362,10 +362,10 @@ class TestFilmCraftIntegration(unittest.TestCase):
         )
         imp_dlg.scan_project_updates()
         self.assertEqual(imp_dlg.updates_table.rowCount(), 1)
-        self.assertEqual(imp_dlg.updates_table.item(0, 5).text(), "Update Available")
+        self.assertTrue(imp_dlg.updates_table.item(0, 7).text().startswith("Update Available"))
         with patch("obol.gui.filmcraft_dialogs.QMessageBox.information"):
             imp_dlg._on_apply_updates()
-        self.assertEqual(imp_dlg.updates_table.item(0, 5).text(), "Up to Date")
+        self.assertEqual(imp_dlg.updates_table.item(0, 7).text(), "Up to Date")
         imp_dlg.close()
         imp_dlg.deleteLater()
         self.app.processEvents()

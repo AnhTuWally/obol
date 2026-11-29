@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QIcon
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QCheckBox,
     QComboBox,
@@ -26,8 +25,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStackedWidget,
-    QTableWidget,
-    QTableWidgetItem,
     QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
@@ -43,19 +40,17 @@ from obol.core.workspace import ObolWorkspace, WorkingFileContext
 from obol.gui.components import (
     DCCAssetBrowserWidget,
     DialogFooter,
-    confirm_destructive_action,
     remember_dialog_fields,
     repolish,
     cached_importable_assets,
     run_with_busy_state,
 )
 from obol.gui.theme import apply_studio_dark_theme
-from obol.gui.tokens import DOWNGRADE, ERROR, SUCCESS, TEXT_MUTED, WARNING
+from obol.gui.media_manager_dialog import DCCMediaManagerWidget
+from obol.plugins.media_registry import DCCMediaRegistry
 from obol.plugins.base import launch_file_with_profile
-from obol.plugins.reaper import ReaperPlugin
 from obol.plugins.reaper_bridge import (
     ReaperBridgeClient,
-    detect_reaper_executable,
     detect_reaper_resource_dir,
     parse_reaper_render_presets,
 )
@@ -316,81 +311,33 @@ class ReaperImportDialog(QDialog):
         tb_layout.addLayout(import_row)
         self.tabs.addTab(tab_browse, "Browse && Import")
 
-        # Tab 2: Session Asset Updates
+        # Tab 2: Session asset updates — the shared DCC Media Manager widget, locked to REAPER
         tab_updates = QWidget()
         tu_layout = QVBoxLayout(tab_updates)
-        tu_top = QHBoxLayout()
-        tu_top.addWidget(QLabel("Scan MIDI (in-project or .mid) & media takes in REAPER to version up or down:"))
-        tu_top.addStretch()
-        self.show_external_chk = QCheckBox("Show external / unmanaged")
-        self.show_external_chk.toggled.connect(lambda _c: self.scan_session_updates(silent_if_offline=True))
-        tu_top.addWidget(self.show_external_chk)
-        self.scan_btn = QPushButton("Scan Open REAPER Session")
-        self.scan_btn.clicked.connect(lambda: self.scan_session_updates(silent_if_offline=False))
-        tu_top.addWidget(self.scan_btn)
-        tu_layout.addLayout(tu_top)
-
-        self.updates_summary_label = QLabel("")
-        self.updates_summary_label.setObjectName("MutedText")
-        tu_layout.addWidget(self.updates_summary_label)
-
-        self.updates_table = QTableWidget(0, 8)
-        self.updates_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.updates_table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.updates_table.setHorizontalHeaderLabels(
-            ["Update", "Track / Take", "Type", "Obol Asset", "Current", "Target Version", "Status", "Match"]
+        self.media_registry = DCCMediaRegistry(self.hub, reaper_bridge=self.bridge)
+        self.media_widget = DCCMediaManagerWidget(
+            tab_updates,
+            self.hub,
+            self.workspace,
+            self.media_registry,
+            dcc_key="reaper",
+            project_name=self._ctx.project_name if self._ctx else "",
+            component_path=self._ctx.component_path if self._ctx else "",
         )
-        self.updates_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.updates_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
-        self.updates_table.setColumnWidth(1, 160)
-        self.updates_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.updates_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
-        self.updates_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        self.updates_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-        self.updates_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
-        self.updates_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
-        tu_layout.addWidget(self.updates_table, 1)
-
-        opts_row = QHBoxLayout()
-        opts_row.addWidget(QLabel("Update Mode:"))
-        self.update_mode_combo = QComboBox()
-        self.update_mode_combo.addItem("Replace Take Source (In-Place)", "replace_source")
-        self.update_mode_combo.addItem("Add as New Active Take (A/B Compare)", "add_take")
-        opts_row.addWidget(self.update_mode_combo)
-
-        opts_row.addWidget(QLabel("MIDI Storage:"))
-        self.midi_mode_combo = QComboBox()
-        self.midi_mode_combo.addItem("Preserve MIDI Mode (In-Project / File Ref)", "preserve")
-        self.midi_mode_combo.addItem("Convert to In-Project MIDI", "in_project")
-        self.midi_mode_combo.addItem("Link as External .mid File", "file_ref")
-        opts_row.addWidget(self.midi_mode_combo)
-
-        self.match_length_chk = QCheckBox("Auto-resize untrimmed items to new file length")
-        self.match_length_chk.setChecked(True)
-        opts_row.addWidget(self.match_length_chk)
-        opts_row.addStretch()
-        tu_layout.addLayout(opts_row)
-
-        tu_btns = QHBoxLayout()
-        self.select_outdated_btn = QPushButton("Select Outdated")
-        self.select_outdated_btn.clicked.connect(lambda: self._set_updates_selection(outdated_only=True))
-        self.select_none_btn = QPushButton("Select None")
-        self.select_none_btn.clicked.connect(lambda: self._set_updates_selection(outdated_only=False))
-        self.version_down_btn = QPushButton("Version Down (v-1)")
-        self.version_down_btn.clicked.connect(self._on_version_down_selected)
-        self.set_latest_btn = QPushButton("Set Latest")
-        self.set_latest_btn.clicked.connect(self._on_set_latest_selected)
-        tu_btns.addWidget(self.select_outdated_btn)
-        tu_btns.addWidget(self.select_none_btn)
-        tu_btns.addWidget(self.version_down_btn)
-        tu_btns.addWidget(self.set_latest_btn)
-        tu_btns.addStretch()
-        self.apply_updates_btn = QPushButton("Apply Version Changes")
-        self.apply_updates_btn.setObjectName("PrimaryButton")
-        self.apply_updates_btn.clicked.connect(self._on_apply_updates)
-        tu_btns.addWidget(self.apply_updates_btn)
-        tu_layout.addLayout(tu_btns)
+        tu_layout.addWidget(self.media_widget)
         self.tabs.addTab(tab_updates, "Session Asset Updates")
+        # Names kept for scripts/tests that drive the dialog directly
+        self.updates_table = self.media_widget.media_table
+        self.show_external_chk = self.media_widget.show_external_chk
+        self.scan_btn = self.media_widget.scan_btn
+        self.select_outdated_btn = self.media_widget.select_outdated_btn
+        self.select_none_btn = self.media_widget.select_none_btn
+        self.version_down_btn = self.media_widget.version_down_btn
+        self.set_latest_btn = self.media_widget.set_latest_btn
+        self.apply_updates_btn = self.media_widget.apply_btn
+        self.update_mode_combo = self.media_widget.update_mode_combo
+        self.midi_mode_combo = self.media_widget.midi_mode_combo
+        self.match_length_chk = self.media_widget.match_length_chk
 
         layout.addWidget(self.tabs, 1)
 
@@ -517,367 +464,34 @@ class ReaperImportDialog(QDialog):
         if idx == 1:
             self.scan_session_updates(silent_if_offline=True)
 
-    def _set_updates_selection(self, outdated_only: bool) -> None:
-        for row in range(self.updates_table.rowCount()):
-            chk = self.updates_table.item(row, 0)
-            if chk is None or not (chk.flags() & Qt.ItemFlag.ItemIsUserCheckable):
-                continue
-            info = chk.data(Qt.ItemDataRole.UserRole)
-            combo = self.updates_table.cellWidget(row, 5)
-            target_ver = combo.currentData() if isinstance(combo, QComboBox) else None
-            if outdated_only and isinstance(target_ver, dict) and info and info.get("tracked", True):
-                differs = int(target_ver["version"]) != int(info["current_version"])
-                chk.setCheckState(Qt.CheckState.Checked if differs else Qt.CheckState.Unchecked)
-            else:
-                chk.setCheckState(Qt.CheckState.Unchecked)
-
-    def _target_rows_for_batch(self) -> list[int]:
-        sel_model = self.updates_table.selectionModel()
-        selected_rows = sorted({idx.row() for idx in sel_model.selectedRows()}) if sel_model else []
-        if not selected_rows:
-            selected_rows = sorted({it.row() for it in self.updates_table.selectedItems()})
-        if selected_rows:
-            return selected_rows
-        checked_rows: list[int] = []
-        tracked_rows: list[int] = []
-        for row in range(self.updates_table.rowCount()):
-            combo = self.updates_table.cellWidget(row, 5)
-            if not isinstance(combo, QComboBox):
-                continue
-            tracked_rows.append(row)
-            chk = self.updates_table.item(row, 0)
-            if chk is not None and chk.checkState() == Qt.CheckState.Checked:
-                checked_rows.append(row)
-        return checked_rows or tracked_rows
-
-    def _on_version_down_selected(self) -> None:
-        for row in self._target_rows_for_batch():
-            combo = self.updates_table.cellWidget(row, 5)
-            if isinstance(combo, QComboBox) and combo.currentIndex() > 0:
-                combo.setCurrentIndex(combo.currentIndex() - 1)
-
-    def _on_set_latest_selected(self) -> None:
-        for row in self._target_rows_for_batch():
-            combo = self.updates_table.cellWidget(row, 5)
-            if isinstance(combo, QComboBox) and combo.count() > 0:
-                combo.setCurrentIndex(combo.count() - 1)
-
-    def _on_target_version_changed(self, row_idx: int) -> None:
-        chk = self.updates_table.item(row_idx, 0)
-        combo = self.updates_table.cellWidget(row_idx, 5)
-        status_it = self.updates_table.item(row_idx, 6)
-        if not chk or not isinstance(combo, QComboBox) or not status_it:
-            return
-        info = chk.data(Qt.ItemDataRole.UserRole)
-        ver_entry = combo.currentData()
-        if not isinstance(info, dict) or not isinstance(ver_entry, dict):
-            return
-        curr_v = int(info["current_version"])
-        targ_v = int(ver_entry["version"])
-        if targ_v > curr_v:
-            status_it.setText(f"Upgrade → v{targ_v:03d}")
-            status_it.setForeground(QColor(WARNING))
-            chk.setCheckState(Qt.CheckState.Checked)
-        elif targ_v < curr_v:
-            status_it.setText(f"Version Down → v{targ_v:03d}")
-            status_it.setForeground(QColor(DOWNGRADE))
-            chk.setCheckState(Qt.CheckState.Checked)
-        else:
-            status_it.setText("Up to Date")
-            status_it.setForeground(QColor(SUCCESS))
-            chk.setCheckState(Qt.CheckState.Unchecked)
-
-    def _populate_updates_row(self, info: dict[str, Any], offline: bool = False) -> None:
-        row_idx = self.updates_table.rowCount()
-        self.updates_table.insertRow(row_idx)
-
-        tracked = bool(info.get("tracked", True))
-        chk = QTableWidgetItem()
-        if tracked:
-            chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-            chk.setCheckState(Qt.CheckState.Checked if info.get("update_available") else Qt.CheckState.Unchecked)
-        else:
-            chk.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
-        chk.setData(Qt.ItemDataRole.UserRole, info)
-
-        track_name = str(info.get("track_name") or "").strip()
-        take_name = str(info.get("take_name") or "").strip()
-        if offline:
-            track_txt = Path(str(info.get("raw_reference") or info.get("current_file") or "")).name
-        elif track_name and take_name:
-            track_txt = f"{track_name} / {take_name}"
-        else:
-            track_txt = track_name or take_name or "—"
-
-        is_midi = bool(info.get("is_midi")) or str(info.get("media_kind")) == "midi"
-        if is_midi:
-            storage = str(info.get("midi_storage") or ("file_ref" if offline else ""))
-            if storage == "in_project":
-                type_txt = "MIDI (in-proj)"
-            elif storage == "file_ref":
-                type_txt = "MIDI (.mid)"
-            else:
-                type_txt = "MIDI"
-        else:
-            type_txt = "Media"
-
-        match_src = "offline .rpp" if offline else str(info.get("matched_by") or "file_path")
-
-        if not tracked:
-            exists = bool(info.get("current_exists", True))
-            asset_it = QTableWidgetItem("External (Unmanaged)")
-            asset_it.setForeground(QColor(TEXT_MUTED))
-            curr_it = QTableWidgetItem("—")
-            ver_it = QTableWidgetItem("—")
-            status_it = QTableWidgetItem("External" if exists else "Missing")
-            status_it.setForeground(QColor(TEXT_MUTED) if exists else QColor(ERROR))
-            self.updates_table.setItem(row_idx, 0, chk)
-            self.updates_table.setItem(row_idx, 1, QTableWidgetItem(track_txt))
-            self.updates_table.setItem(row_idx, 2, QTableWidgetItem(type_txt))
-            self.updates_table.setItem(row_idx, 3, asset_it)
-            self.updates_table.setItem(row_idx, 4, curr_it)
-            self.updates_table.setItem(row_idx, 5, ver_it)
-            self.updates_table.setItem(row_idx, 6, status_it)
-            self.updates_table.setItem(row_idx, 7, QTableWidgetItem(match_src))
-            return
-
-        asset_it = QTableWidgetItem(f"{info['component']} / {info['kind']} / {info['asset_key']}")
-        curr_it = QTableWidgetItem(f"v{int(info['current_version']):03d}")
-
-        ver_combo = QComboBox()
-        versions = list(info.get("available_versions") or [])
-        if not versions:
-            versions = [
-                {
-                    "version": int(info["current_version"]),
-                    "version_label": f"v{int(info['current_version']):03d}",
-                    "file_path": info["current_file"],
-                    "file_name": Path(str(info["current_file"])).name,
-                    "is_latest": not info.get("update_available"),
-                }
-            ]
-            if info.get("update_available"):
-                versions.append({
-                    "version": int(info["latest_version"]),
-                    "version_label": f"v{int(info['latest_version']):03d}",
-                    "file_path": info["latest_file"],
-                    "file_name": Path(str(info["latest_file"])).name,
-                    "is_latest": True,
-                })
-
-        latest_idx = 0
-        for idx, v in enumerate(versions):
-            lbl = f"{v['version_label']}{' ★' if v.get('is_latest') else ''}"
-            ver_combo.addItem(lbl, v)
-            if int(v["version"]) == int(info["latest_version"]):
-                latest_idx = idx
-        ver_combo.setCurrentIndex(latest_idx)
-        ver_combo.currentIndexChanged.connect(lambda _idx, r=row_idx: self._on_target_version_changed(r))
-
-        if info.get("update_available"):
-            status_it = QTableWidgetItem(f"Upgrade → v{int(info['latest_version']):03d}")
-            status_it.setForeground(QColor(WARNING))
-        else:
-            status_it = QTableWidgetItem("Up to Date")
-            status_it.setForeground(QColor(SUCCESS))
-
-        self.updates_table.setItem(row_idx, 0, chk)
-        self.updates_table.setItem(row_idx, 1, QTableWidgetItem(track_txt))
-        self.updates_table.setItem(row_idx, 2, QTableWidgetItem(type_txt))
-        self.updates_table.setItem(row_idx, 3, asset_it)
-        self.updates_table.setItem(row_idx, 4, curr_it)
-        self.updates_table.setCellWidget(row_idx, 5, ver_combo)
-        self.updates_table.setItem(row_idx, 6, status_it)
-        self.updates_table.setItem(row_idx, 7, QTableWidgetItem(match_src))
+    def _sync_media_context(self) -> None:
+        raw_root = self.project_combo.currentData()
+        proot = self._ctx.project_root if self._ctx else (Path(str(raw_root)) if raw_root else None)
+        rpp = Path(self.active_rpp) if self.active_rpp else None
+        # Live session when the bridge is up; otherwise relink the working .rpp on disk
+        use_file = bool(rpp and rpp.is_file() and rpp.suffix.lower() == ".rpp" and not self.bridge.is_connected())
+        self.media_widget.set_context(
+            project_root=proot,
+            project_name=self._ctx.project_name if self._ctx else self.project_combo.currentText(),
+            target_file=rpp if use_file else None,
+            clear_target_file=not use_file,
+        )
 
     def scan_session_updates(self, silent_if_offline: bool = False) -> None:
         self._refresh_bridge_pill()
-        raw_root = self.project_combo.currentData()
-        proot = self._ctx.project_root if self._ctx else (Path(str(raw_root)) if raw_root else None)
-        include_external = hasattr(self, "show_external_chk") and self.show_external_chk.isChecked()
-
-        self.updates_table.setRowCount(0)
-        self._offline_rpp_mode = False
-
-        if not self.bridge.is_connected():
-            rpp_cand = Path(self.active_rpp) if self.active_rpp else None
-            if rpp_cand and rpp_cand.is_file() and rpp_cand.suffix.lower() == ".rpp":
-                self._offline_rpp_mode = True
-                refs = ReaperPlugin.find_outdated_rpp_references(
-                    rpp_cand,
-                    proot,
-                    self.workspace,
-                    include_external=include_external,
-                )
-                for ref in refs:
-                    self._populate_updates_row(ref, offline=True)
-                tracked_cnt = sum(1 for r in refs if r.get("tracked", True))
-                outdated_cnt = sum(1 for r in refs if r.get("update_available"))
-                self.updates_summary_label.setText(
-                    f"Offline .rpp scan ({rpp_cand.name}): {tracked_cnt} Obol-tracked reference(s), {outdated_cnt} update(s) available."
-                )
-                return
-
-            self.updates_summary_label.setText(
-                "REAPER Bridge offline — start REAPER (with Obol Bridge) or open a working .rpp to scan."
-            )
+        self._sync_media_context()
+        if self.media_widget.target_file is None and not self.bridge.is_connected():
+            msg = "REAPER Bridge offline — start REAPER (with Obol Bridge) or open a working .rpp to scan."
+            self.media_widget.feedback_banner.set_feedback(msg, "warn")
             if not silent_if_offline:
                 QMessageBox.warning(self, "REAPER Bridge Offline", "Open REAPER with Obol Bridge active to scan the session.")
             return
-
-        try:
-            session_items = self.bridge.query_session_media()
-        except Exception as exc:
-            if not silent_if_offline:
-                QMessageBox.warning(self, "Scan Failed", str(exc))
-            self.updates_summary_label.setText(f"Scan failed: {exc}")
-            return
-
-        matched_rows: list[dict[str, Any]] = []
-        ext_count = 0
-        seen_takes: set[tuple[str, str]] = set()
-        for sit in session_items:
-            info = self.workspace.resolve_reaper_session_item(proot, sit)
-            if info is None:
-                if include_external:
-                    fpath_str = str(sit.get("file_path") or "").strip()
-                    take_key = str(sit.get("take_guid") or f"{sit.get('item_idx')}:{sit.get('take_idx')}")
-                    dedup_key = (take_key, fpath_str)
-                    if dedup_key in seen_takes:
-                        continue
-                    seen_takes.add(dedup_key)
-                    fp = Path(fpath_str).expanduser().resolve() if fpath_str else None
-                    ext_row = {
-                        "tracked": False,
-                        "track_name": str(sit.get("track_name") or ""),
-                        "take_name": str(sit.get("take_name") or ""),
-                        "is_midi": bool(sit.get("is_midi")),
-                        "midi_storage": str(sit.get("midi_storage") or ""),
-                        "current_file": fp or "",
-                        "current_exists": fp.is_file() if fp is not None else True,
-                        "matched_by": "untracked",
-                    }
-                    ext_count += 1
-                    self._populate_updates_row(ext_row, offline=False)
-                continue
-            take_key = str(info.get("take_guid") or f"{info.get('item_idx')}:{info.get('take_idx')}")
-            dedup_key = (take_key, str(info.get("current_file") or ""))
-            if dedup_key in seen_takes:
-                continue
-            seen_takes.add(dedup_key)
-            matched_rows.append(info)
-            self._populate_updates_row(info, offline=False)
-
-        midi_cnt = sum(1 for r in matched_rows if r.get("is_midi"))
-        media_cnt = len(matched_rows) - midi_cnt
-        outdated_cnt = sum(1 for r in matched_rows if r.get("update_available"))
-        ext_suffix = f", {ext_count} external" if ext_count else ""
-        self.updates_summary_label.setText(
-            f"Scanned {len(session_items)} session take(s): matched {len(matched_rows)} Obol asset(s) "
-            f"({midi_cnt} MIDI, {media_cnt} media), {outdated_cnt} update(s) available{ext_suffix}."
-        )
+        self.media_widget.scan(silent=silent_if_offline)
 
     def _on_apply_updates(self) -> None:
-        raw_root = self.project_combo.currentData()
-        proot = self._ctx.project_root if self._ctx else (Path(str(raw_root)) if raw_root else None)
+        self._sync_media_context()
+        self.media_widget.apply_changes()
 
-        offline_replacements: dict[str, Path] = {}
-        take_updates: list[dict[str, Any]] = []
-        legacy_replacements: dict[str, str] = {}
-
-        for row in range(self.updates_table.rowCount()):
-            chk = self.updates_table.item(row, 0)
-            if not chk or chk.checkState() != Qt.CheckState.Checked:
-                continue
-            info = chk.data(Qt.ItemDataRole.UserRole)
-            if not info or not isinstance(info, dict) or not info.get("tracked", True):
-                continue
-            combo = self.updates_table.cellWidget(row, 5)
-            ver_entry = combo.currentData() if isinstance(combo, QComboBox) else None
-            if isinstance(ver_entry, dict):
-                target_file = Path(str(ver_entry["file_path"]))
-                target_ver = int(ver_entry["version"])
-            else:
-                target_file = Path(str(info["latest_file"]))
-                target_ver = int(info["latest_version"])
-
-            curr_file = Path(str(info["current_file"]))
-            if target_ver == int(info["current_version"]) and target_file == curr_file:
-                continue
-
-            if self._offline_rpp_mode and not self.bridge.is_connected():
-                raw_ref = str(info.get("raw_reference") or "")
-                if raw_ref:
-                    offline_replacements[raw_ref] = target_file
-            else:
-                legacy_replacements[str(curr_file)] = str(target_file)
-                new_meta = {
-                    "project_root": str(info.get("project_root") or (proot.resolve() if proot else "") or str((info.get("obol_ext") or {}).get("project_root") or "")),
-                    "scope": str(info["kind"]),
-                    "component": str(info["component"]),
-                    "asset_key": str(info["asset_key"]),
-                    "version": target_ver,
-                    "file_path": str(target_file.resolve()),
-                    "file_name": target_file.name,
-                    "media_kind": str(info.get("media_kind") or ("midi" if target_file.suffix.lower() in (".mid", ".midi") else "media")),
-                }
-                take_updates.append({
-                    "take_guid": str(info.get("take_guid") or ""),
-                    "item_guid": str(info.get("item_guid") or ""),
-                    "old_path": str(curr_file),
-                    "target_path": str(target_file),
-                    "asset_meta": new_meta,
-                })
-
-        if self._offline_rpp_mode and not self.bridge.is_connected():
-            if not offline_replacements:
-                QMessageBox.information(self, "Session Asset Updates", "No outdated items are checked for update.")
-                return
-            if not self.active_rpp:
-                return
-            rpp_path = Path(self.active_rpp)
-            rel_proot = proot or (Path(str(next(iter(offline_replacements.values())))).parent)
-            try:
-                res = ReaperPlugin.update_rpp_references(
-                    rpp_path, rel_proot, self.workspace, replacements=offline_replacements
-                )
-                QMessageBox.information(
-                    self,
-                    "Updated .rpp References",
-                    f"Relinked {res.get('updated_count', 0)} reference(s) in {Path(self.active_rpp).name}.",
-                )
-                self.scan_session_updates(silent_if_offline=True)
-            except Exception as exc:
-                QMessageBox.warning(self, "Update Failed", str(exc))
-            return
-
-        if not take_updates:
-            QMessageBox.information(self, "Session Asset Updates", "No items with a changed target version are checked.")
-            return
-
-        update_mode = str(self.update_mode_combo.currentData() or "replace_source")
-        midi_mode = str(self.midi_mode_combo.currentData() or "preserve")
-        match_length = "auto" if self.match_length_chk.isChecked() else "never"
-
-        try:
-            res = self.bridge.update_media_sources(
-                replacements=legacy_replacements,
-                take_updates=take_updates,
-                update_mode=update_mode,
-                midi_mode=midi_mode,
-                match_length=match_length,
-            )
-            midi_upd = int(res.get("updated_midi_takes", 0))
-            media_upd = int(res.get("updated_media_takes", 0))
-            detail = f" ({midi_upd} MIDI, {media_upd} media)" if (midi_upd or media_upd) else ""
-            QMessageBox.information(
-                self,
-                "Updated REAPER Takes",
-                f"Updated {res.get('updated_takes', 0)} take(s){detail} across {res.get('updated_items', 0)} media item(s).",
-            )
-            self.scan_session_updates(silent_if_offline=True)
-        except Exception as exc:
-            QMessageBox.warning(self, "Update Failed", str(exc))
 
 
 class ReaperExportPublishDialog(QDialog):
