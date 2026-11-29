@@ -1201,6 +1201,15 @@ class ObolMainWindow(QMainWindow):
         if QApplication.platformName() != "offscreen":
             self._dcc_poll_timer.start()
 
+        for drop_list, target in (
+            (self.working_list, "working/"),
+            (self.repo_asset_tree, "repo/"),
+            (self.repo_version_list, "repo/"),
+            (self.published_deliverable_tree, "published/"),
+            (self.published_version_tree, "published/"),
+        ):
+            drop_list.externalDragEntered.connect(lambda n, t=target: self._on_external_drag_entered(n, t))
+
         self._install_shortcuts()
         self._restore_window_geometry()
         self.refresh_all()
@@ -1685,6 +1694,17 @@ class ObolMainWindow(QMainWindow):
         self._cached_dcc_targets = result["targets"]
         self._refresh_dcc_target_ui(refresh_bridges=False)
 
+    def _on_external_drag_entered(self, count: int, target: str) -> None:
+        """Tells the user, before they release, whether a drop ingests immediately or opens a dialog."""
+        noun = f"{count} item{'s' if count != 1 else ''}"
+        if self.hub.config.fast_drop:
+            self.show_status_message(
+                f"⚡ Fast Drop ON — dropping {noun} ingests into {target} immediately with default names", 3000,
+                level="warning",
+            )
+        else:
+            self.show_status_message(f"Drop {noun} to review names and metadata before ingesting into {target}", 3000)
+
     def _update_fast_drop_button(self) -> None:
         on = self.hub.config.fast_drop
         self.fast_drop_btn.setText("Fast Drop: ON" if on else "Fast Drop: OFF")
@@ -2044,6 +2064,7 @@ class ObolMainWindow(QMainWindow):
         "REPO_ASSET_DELETED": "Deleted repo asset {asset_path}",
         "DELIVERABLE_CREATED": "New deliverable {deliverable_path}",
         "FILE_PUBLISHED": "Published {deliverable_path} {version_label}",
+        "FILE_PUBLISHED_ADDED": "Added files to {deliverable_path} {version_label}",
         "PUBLISHED_METADATA_UPDATED": "Edited {deliverable_path} {version_label} metadata",
         "PUBLISHED_VERSION_DELETED": "Deleted {deliverable_path} {version_label}",
         "DELIVERABLE_DELETED": "Deleted deliverable {deliverable_path}",
@@ -3749,6 +3770,7 @@ class ObolMainWindow(QMainWindow):
                     tags=list(vals["tags"]),  # type: ignore[arg-type]
                     copy_mode=str(vals["copy_mode"]),
                     rename_to_convention=bool(vals["rename_to_convention"]),
+                    custom=dict(vals.get("custom") or {}),  # type: ignore[arg-type]
                 ),
                 _done,
                 busy=f"Ingesting {len(source_paths)} item(s) into working/…",
@@ -4081,6 +4103,7 @@ class ObolMainWindow(QMainWindow):
                     publish_items=list(vals["publish_items"]),  # type: ignore[arg-type]
                     target_version=vals["target_version"],  # type: ignore[arg-type]
                     keep_original_names=bool(vals["keep_original_names"]),
+                    custom=dict(vals.get("custom") or {}),  # type: ignore[arg-type]
                 ),
                 _done,
                 busy=f"Publishing to {deliv_name}/…",
@@ -5982,10 +6005,24 @@ class ObolMainWindow(QMainWindow):
             self.refresh_all()
             self.show_status_message(f"✓ Created project '{dlg.created_project_name}'")
 
+    def _settings_fingerprint(self) -> str:
+        """Cheap fingerprint of hub config + template files, to skip a full refresh when nothing changed."""
+        parts = [json.dumps(self.hub.config.to_dict(), sort_keys=True, default=str)]
+        root = getattr(self.hub.template_manager, "templates_root", None)
+        if root is not None and Path(root).is_dir():
+            stats = [(str(f), f.stat().st_mtime_ns) for f in Path(root).rglob("*") if f.is_file()]
+            parts.append(json.dumps(sorted(stats)))
+        return "\n".join(parts)
+
+    def _refresh_if_settings_changed(self, before: str) -> None:
+        if self._settings_fingerprint() != before:
+            self.refresh_all()
+
     def open_software_settings_dialog(self) -> None:
+        before = self._settings_fingerprint()
         dlg = SoftwareSettingsDialog(self, self.hub)
         dlg.exec()
-        self.refresh_all()
+        self._refresh_if_settings_changed(before)
 
     def open_integrations_manager_dialog(self, initial_dcc: str = "") -> None:
         dlg = IntegrationsManagerDialog(
@@ -5996,7 +6033,7 @@ class ObolMainWindow(QMainWindow):
         )
         dlg.exec()
         self._reports_cache = None  # integrations may have changed: re-probe on the next poll
-        self.refresh_all()
+        self._request_dcc_status_refresh(force_reports=True)
 
     def open_template_manager_dialog(self, initial_tab: int = 0) -> None:
         dlg = TemplateManagerDialog(
@@ -6006,8 +6043,9 @@ class ObolMainWindow(QMainWindow):
             active_component_path=self.active_component_path,
             initial_tab=initial_tab,
         )
+        before = self._settings_fingerprint()
         dlg.exec()
-        self.refresh_all()
+        self._refresh_if_settings_changed(before)
 
     def _unarchive_active_project(self) -> None:
         if not self.active_project_name:

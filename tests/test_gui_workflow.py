@@ -150,5 +150,43 @@ class TestGuiWorkflow(unittest.TestCase):
         win.close()
 
 
+    def test_publish_version_stores_custom_fields(self) -> None:
+        win = ObolMainWindow(hub=self.hub)
+        comp = win.active_component_path
+        f = self.root / "mix.wav"
+        f.write_bytes(b"m")
+        bundle = self.ws.publish_version(
+            self.proj_root, comp, source_files=[f], deliverable_name="main", custom={"client": "ACME", " ": "x"}
+        )
+        self.assertEqual(bundle.custom, {"client": "ACME"})
+        win.close()
+
+    def test_settings_dialogs_refresh_only_when_something_changed(self) -> None:
+        win = ObolMainWindow(hub=self.hub)
+        with mock.patch("obol.gui.app.SoftwareSettingsDialog"), mock.patch.object(win, "refresh_all") as refresh:
+            win.open_software_settings_dialog()
+        refresh.assert_not_called()
+
+        def _change(*_a, **_k):  # type: ignore[no-untyped-def]
+            self.hub.config.author_name = "Someone Else"
+            return 0
+
+        with mock.patch("obol.gui.app.SoftwareSettingsDialog") as dlg_cls, mock.patch.object(win, "refresh_all") as refresh:
+            dlg_cls.return_value.exec.side_effect = _change
+            win.open_software_settings_dialog()
+        refresh.assert_called_once()
+        win.close()
+
+    def test_fast_drop_drag_hint(self) -> None:
+        win = ObolMainWindow(hub=self.hub)
+        self.hub.config.fast_drop = True
+        win._on_external_drag_entered(2, "repo/")
+        self.assertIn("Fast Drop ON", win.status_feedback_label.text())
+        self.hub.config.fast_drop = False
+        win._on_external_drag_entered(1, "repo/")
+        self.assertIn("review names", win.status_feedback_label.text())
+        win.close()
+
+
 if __name__ == "__main__":
     unittest.main()

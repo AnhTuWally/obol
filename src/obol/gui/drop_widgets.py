@@ -213,6 +213,8 @@ class DropTreeWidget(QTreeWidget):
     """QTreeWidget accepting external OS file/folder drops and optional OS drag-out of local files."""
 
     filesDropped = Signal(list, object)
+    # Emitted once when an external file drag enters (lets the window show what a drop will do)
+    externalDragEntered = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -321,9 +323,11 @@ class DropTreeWidget(QTreeWidget):
         if self._is_internal_source(event):
             event.ignore()
             return
-        if extract_local_drop_paths(event):
+        paths = extract_local_drop_paths(event)
+        if paths:
             set_drag_active(self, True)
             event.acceptProposedAction()
+            self.externalDragEntered.emit(len(paths))
             return
         super().dragEnterEvent(event)
 

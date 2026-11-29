@@ -3350,6 +3350,8 @@ class IngestWorkingDialog(QDialog):
         form.addRow("Note:", self.comment_edit)
         form.addRow("Tags:", self.tags_edit)
         layout.addLayout(form)
+        self.custom_meta_editor = CustomMetadataEditor(self)
+        layout.addWidget(self.custom_meta_editor)
 
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
@@ -3367,6 +3369,7 @@ class IngestWorkingDialog(QDialog):
             "copy_mode": str(self.copy_mode_combo.currentData() or "copy"),
             "comment": self.comment_edit.text().strip(),
             "tags": tags,
+            "custom": self.custom_meta_editor.get_data(),
         }
 
 
@@ -3476,6 +3479,8 @@ class PublishDeliverableDialog(QDialog):
         bottom_form.addRow("Note:", self.comment_edit)
         bottom_form.addRow("Tags:", self.tags_edit)
         layout.addLayout(bottom_form)
+        self.custom_meta_editor = CustomMetadataEditor(self)
+        layout.addWidget(self.custom_meta_editor)
 
         cancel_btn = QPushButton("Cancel")
         cancel_btn.clicked.connect(self.reject)
@@ -3641,6 +3646,7 @@ class PublishDeliverableDialog(QDialog):
             "keep_original_names": self.keep_names_chk.isChecked(),
             "comment": self.comment_edit.text().strip(),
             "tags": tags,
+            "custom": self.custom_meta_editor.get_data(),
         }
 
 

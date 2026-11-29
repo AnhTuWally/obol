@@ -1291,6 +1291,7 @@ class ObolWorkspace:
         publish_items: Optional[list[PublishItem]] = None,
         target_version: Optional[int] = None,
         keep_original_names: bool = False,
+        custom: Optional[dict[str, Any]] = None,
     ) -> VersionBundle:
         """Publishes exported deliverable(s) into published/<deliverable_name>/vNNN/ with lineage binding."""
         items = list(publish_items or [])
@@ -1402,6 +1403,8 @@ class ObolWorkspace:
             deliverable.versions.append(bundle)
             deliverable.latest_version = max(deliverable.latest_version, pub_ver)
             event_type = "FILE_PUBLISHED"
+        if custom:
+            bundle.custom.update({str(k): v for k, v in custom.items() if str(k).strip()})
 
         evt = append_event(
             project_root,
@@ -1415,6 +1418,7 @@ class ObolWorkspace:
                 "primary_file": bundle.primary_file,
                 "files": [f.to_dict() for f in new_tracked],
                 "comment": bundle.comment,
+                **({"custom": dict(bundle.custom)} if custom else {}),
             },
         )
         snapshot.last_event_id = evt.id
