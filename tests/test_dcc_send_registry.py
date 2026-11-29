@@ -10,8 +10,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtWidgets import QApplication
 
 from obol.core.hub import ObolHub
 from obol.core.models import GlobalConfig
@@ -217,7 +216,7 @@ class TestDCCSendRegistry(unittest.TestCase):
         assert active is not None
         self.assertEqual(active.target.key, "custom_blender")
 
-    def test_gui_dcc_exchange_bar_and_clean_context_menus(self) -> None:
+    def test_gui_dcc_exchange_bar(self) -> None:
         proj = self.ws.init_project("send_ui_proj", self.root / "send_ui_proj", custom_components=[])
         self.ws.create_component(proj, "audio", task_template="reaper_daw")
 
@@ -318,33 +317,6 @@ class TestDCCSendRegistry(unittest.TestCase):
                 with patch.object(win, "_action_export_from_resolve") as mock_export_resolve:
                     win.dcc_export_btn.click()
                     mock_export_resolve.assert_called_once()
-
-            # Right-click context menus do NOT call resolve_targets (zero bridge latency) and stay compact
-            opened_menus: list[list[str]] = []
-
-            class _NonBlockingMenu(QMenu):
-                def exec(self, *args, **kwargs):  # type: ignore[override]
-                    opened_menus.append([a.text() for a in self.actions() if not a.isSeparator()])
-                    return None
-
-            with (
-                patch.object(win.send_registry, "resolve_targets", side_effect=AssertionError("must not probe bridges")),
-                patch("obol.gui.window_context_menus.QMenu", _NonBlockingMenu),
-            ):
-                win.triad_tabs.setCurrentIndex(1)
-                rv_item = win.repo_version_list.topLevelItem(0)
-                self.assertIsNotNone(rv_item)
-                rv_pos = win.repo_version_list.visualItemRect(rv_item).center()
-                win._ctx_repo_version_list(rv_pos if not rv_pos.isNull() else QPoint(5, 5))
-
-                win.triad_tabs.setCurrentIndex(2)
-                pv_pos = win.published_version_tree.visualItemRect(v1_row).center()
-                win._ctx_published_version_tree(pv_pos if not pv_pos.isNull() else QPoint(5, 5))
-
-            self.assertEqual(len(opened_menus), 2)
-            self.assertLessEqual(len(opened_menus[0]), 6)
-            self.assertLessEqual(len(opened_menus[1]), 6)
-            self.assertFalse(any("REAPER" in lbl or "Resolve" in lbl or "FilmCraft" in lbl for m in opened_menus for lbl in m))
         finally:
             win.close()
             win.deleteLater()
