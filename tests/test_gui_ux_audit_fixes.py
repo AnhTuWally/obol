@@ -320,7 +320,7 @@ class TestGuiUxAuditFixes(unittest.TestCase):
             picked.write_bytes(b"WAV")
             pick_ret = ([str(picked)], "")
             with patch("obol.gui.app.QFileDialog.getOpenFileNames", return_value=pick_ret), patch(
-                "obol.gui.app.SmartIngestDialog"
+                "obol.gui.window_triad_actions.SmartIngestDialog"
             ) as mock_ing_dlg:
                 mock_ing_dlg.return_value.exec.return_value = SmartIngestDialog.DialogCode.Rejected
                 win._action_ingest_repo_file()
@@ -328,7 +328,7 @@ class TestGuiUxAuditFixes(unittest.TestCase):
                 self.assertEqual(mock_ing_dlg.call_args.kwargs["source_files"], [picked])
 
             with patch("obol.gui.app.QFileDialog.getOpenFileNames", return_value=pick_ret), patch(
-                "obol.gui.app.PublishDeliverableDialog"
+                "obol.gui.window_triad_actions.PublishDeliverableDialog"
             ) as mock_pub_dlg:
                 mock_pub_dlg.return_value.exec.return_value = PublishDeliverableDialog.DialogCode.Rejected
                 win._action_publish_deliverable()
@@ -337,7 +337,7 @@ class TestGuiUxAuditFixes(unittest.TestCase):
 
             # Cancelling the picker opens nothing
             with patch("obol.gui.app.QFileDialog.getOpenFileNames", return_value=([], "")), patch(
-                "obol.gui.app.PublishDeliverableDialog"
+                "obol.gui.window_triad_actions.PublishDeliverableDialog"
             ) as mock_pub_dlg2:
                 win._action_publish_deliverable()
                 mock_pub_dlg2.assert_not_called()

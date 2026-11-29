@@ -423,7 +423,7 @@ class TestGuiAndCliSmoke(unittest.TestCase):
 
         win.triad_tabs.setCurrentIndex(0)
         before_vers = len(load_component_snapshot(proj_root, win.active_component_path).working_versions)
-        with patch("obol.gui.app.QInputDialog.getText", side_effect=AssertionError("Version Up must not prompt")):
+        with patch("PySide6.QtWidgets.QInputDialog.getText", side_effect=AssertionError("Version Up must not prompt")):
             win._action_version_up_working()
         after_vers = len(load_component_snapshot(proj_root, win.active_component_path).working_versions)
         self.assertEqual(after_vers, before_vers + 1)

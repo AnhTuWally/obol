@@ -329,7 +329,7 @@ class TestDCCSendRegistry(unittest.TestCase):
 
             with (
                 patch.object(win.send_registry, "resolve_targets", side_effect=AssertionError("must not probe bridges")),
-                patch("obol.gui.app.QMenu", _NonBlockingMenu),
+                patch("obol.gui.window_context_menus.QMenu", _NonBlockingMenu),
             ):
                 win.triad_tabs.setCurrentIndex(1)
                 rv_item = win.repo_version_list.topLevelItem(0)

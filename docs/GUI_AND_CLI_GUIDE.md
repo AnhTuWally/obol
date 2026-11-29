@@ -7,6 +7,20 @@ This document describes the architecture of the PySide6 Desktop GUI (`src/obol/g
 ## 1. Desktop GUI Architecture (`src/obol/gui/`)
 
 ### A. Main Window Layout (`ObolMainWindow` in `src/obol/gui/app.py`)
+
+`ObolMainWindow` is assembled from mixins so each concern lives in its own module:
+
+| Module | Contents |
+|---|---|
+| `app.py` | Window construction, shortcuts, status bar, project/component loading, Triad refresh, settings dialogs, `launch_gui` |
+| `window_inspector.py` | Inspector pane: selection helpers, context-aware actions, metadata editing and copy/paste |
+| `window_triad_actions.py` | Add component, version up, ingest, new asset/deliverable, publish, launch, double-click, open/delete |
+| `window_dcc.py` | Background DCC status polling, Exchange Bar, send/export, REAPER / Resolve / FilmCraft actions |
+| `window_context_menus.py` | Right-click menus for the component tree and the Triad lists |
+| `publish_target_form.py` | `PublishTargetForm` / `ExistingFilesPicker` shared by the DCC export dialogs |
+| `status_poller.py` | `BackgroundPoller` (one job at a time on a worker thread) |
+
+When patching in tests, patch names in the module that uses them (e.g. `obol.gui.window_triad_actions.SmartIngestDialog`).
 To keep day-to-day navigation effortless and clutter-free, the main window uses a **Minimalist Top Header Bar + Central Stack (Welcome Screen / 3-Pane Splitter) + Bottom Status Bar**:
 
 1. **Top Header Bar (`QFrame#TopBar`)**:
