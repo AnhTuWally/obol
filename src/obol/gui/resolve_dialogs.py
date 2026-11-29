@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
-    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -32,10 +31,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from obol.core.models import default_deliverables_for
 from obol.core.hub import ObolHub
 from obol.core.models import ResolveProjectLink, VersionBundle
-from obol.core.storage import discover_project_components, load_component_snapshot
+from obol.core.storage import load_component_snapshot
 from obol.core.workspace import ObolWorkspace
 from obol.gui.components import (
     DCCAssetBrowserWidget,
@@ -46,6 +44,7 @@ from obol.gui.components import (
     cached_importable_assets,
     run_with_busy_state,
 )
+from obol.gui.publish_target_form import ExistingFilesPicker, PublishTargetForm
 from obol.gui.theme import apply_studio_dark_theme
 from obol.gui.media_manager_dialog import DCCMediaManagerWidget
 from obol.plugins.media_registry import DCCMediaRegistry
@@ -402,31 +401,23 @@ class ResolveExportPublishDialog(QDialog):
         )
         b_layout.addWidget(b_lbl)
 
-        ctx_form = QFormLayout()
-        self.project_combo = QComboBox()
-        for p in self.hub.list_projects():
-            self.project_combo.addItem(p.name, p.local_path)
-        self.component_combo = QComboBox()
-        self.working_ver_combo = QComboBox()
-        ctx_form.addRow("Target Obol Project:", self.project_combo)
-        ctx_form.addRow("Target Component:", self.component_combo)
-        ctx_form.addRow("Source Working:", self.working_ver_combo)
-        b_layout.addLayout(ctx_form)
+        self.target_form = PublishTargetForm(
+            self,
+            self.hub,
+            self.workspace,
+            software="resolve",
+            note_placeholder="Release notes (e.g., Rough cut v2, Final grade ProRes)",
+        )
+        self.project_combo = self.target_form.project_combo
+        self.component_combo = self.target_form.component_combo
+        self.working_ver_combo = self.target_form.working_ver_combo
+        self.deliverable_combo = self.target_form.deliverable_combo
+        self.target_ver_combo = self.target_form.target_ver_combo
+        self.note_edit = self.target_form.note_edit
+        self.tags_edit = self.target_form.tags_edit
+        b_layout.addWidget(self.target_form.context_widget)
         layout.addWidget(banner)
-
-        deliv_form = QFormLayout()
-        self.deliverable_combo = QComboBox()
-        self.deliverable_combo.setEditable(True)
-        self.target_ver_combo = QComboBox()
-        self.note_edit = QLineEdit()
-        self.note_edit.setPlaceholderText("Release notes (e.g., Rough cut v2, Final grade ProRes)")
-        self.tags_edit = QLineEdit()
-        self.tags_edit.setPlaceholderText("comma-separated tags")
-        deliv_form.addRow("Deliverable Name:", self.deliverable_combo)
-        deliv_form.addRow("Target Version:", self.target_ver_combo)
-        deliv_form.addRow("Note:", self.note_edit)
-        deliv_form.addRow("Tags:", self.tags_edit)
-        layout.addLayout(deliv_form)
+        layout.addWidget(self.target_form.release_widget)
 
         method_row = QHBoxLayout()
         method_row.addWidget(QLabel("Export Method:"))
@@ -511,8 +502,9 @@ class ResolveExportPublishDialog(QDialog):
         page_existing = QFrame()
         page_existing.setObjectName("PanelCard")
         pe_layout = QVBoxLayout(page_existing)
-        self.existing_files_list = QListWidget()
-        pe_layout.addWidget(self.existing_files_list, 1)
+        self.existing_picker = ExistingFilesPicker(page_existing)
+        self.existing_files_list = self.existing_picker.list_widget
+        pe_layout.addWidget(self.existing_picker, 1)
         pe_btns = QHBoxLayout()
         browse_btn = QPushButton("Browse Files...")
         browse_btn.clicked.connect(self._browse_existing_files)
@@ -537,15 +529,9 @@ class ResolveExportPublishDialog(QDialog):
         layout.addWidget(DialogFooter(self, cancel_button=cancel_btn, primary_button=self.export_btn))
 
         self.method_combo.currentIndexChanged.connect(self.method_stack.setCurrentIndex)
-        self.project_combo.currentIndexChanged.connect(self._reload_components)
-        self.component_combo.currentIndexChanged.connect(self._reload_component_details)
-        self.deliverable_combo.currentTextChanged.connect(self._reload_target_versions)
+        self.target_form.targetVersionsReloaded.connect(self._on_default_name_changed)
 
-        if init_proj:
-            idx = self.project_combo.findText(init_proj)
-            if idx >= 0:
-                self.project_combo.setCurrentIndex(idx)
-        self._reload_components(preselect_comp=init_comp)
+        self.target_form.select(init_proj, init_comp)
         remember_dialog_fields(self, "resolve_export", {"method": self.method_combo})
 
     def _current_target(self) -> tuple[str, Optional[Path], str, int]:
@@ -556,73 +542,25 @@ class ResolveExportPublishDialog(QDialog):
         w_ver = int(self.working_ver_combo.currentData() or 1)
         return pname, proot, comp, w_ver
 
+    # Thin wrappers kept for callers/tests; the logic lives in PublishTargetForm
     def _reload_components(self, _idx: int = 0, preselect_comp: str = "") -> None:
-        self.component_combo.blockSignals(True)
-        self.component_combo.clear()
-        raw_root = self.project_combo.currentData()
-        if raw_root and Path(str(raw_root)).is_dir():
-            for comp in discover_project_components(Path(str(raw_root))):
-                self.component_combo.addItem(comp, comp)
-        if preselect_comp:
-            idx = self.component_combo.findData(preselect_comp)
-            if idx >= 0:
-                self.component_combo.setCurrentIndex(idx)
-        self.component_combo.blockSignals(False)
-        self._reload_component_details()
+        self.target_form.reload_components(preselect_comp=preselect_comp)
 
     def _reload_component_details(self) -> None:
-        _, proot, comp, _ = self._current_target()
-        self.working_ver_combo.clear()
-        self.deliverable_combo.blockSignals(True)
-        curr_deliv = self.deliverable_combo.currentText().strip() or "main"
-        self.deliverable_combo.clear()
-        defaults = default_deliverables_for("resolve")
-        if proot and comp and proot.is_dir():
-            snap = load_component_snapshot(proot, comp)
-            for w in reversed(snap.working_versions):
-                self.working_ver_combo.addItem(w.version_label, w.version)
-            if not snap.working_versions:
-                self.working_ver_combo.addItem("v001 (new)", 1)
-            existing = list(snap.published_deliverables.keys())
-            for d in list(dict.fromkeys(existing + defaults)):
-                self.deliverable_combo.addItem(d)
-        else:
-            self.working_ver_combo.addItem("v001", 1)
-            for d in defaults:
-                self.deliverable_combo.addItem(d)
-        self.deliverable_combo.setCurrentText(curr_deliv)
-        self.deliverable_combo.blockSignals(False)
-        self._reload_target_versions()
+        self.target_form.reload_component_details()
 
     def _reload_target_versions(self) -> None:
-        _, proot, comp, _ = self._current_target()
-        self.target_ver_combo.clear()
-        next_v = 1
-        existing_vers: list[int] = []
-        if proot and comp and proot.is_dir():
-            snap = load_component_snapshot(proot, comp)
-            deliv_key = self.workspace.normalize_deliverable_name(self.deliverable_combo.currentText())
-            deliv = snap.published_deliverables.get(deliv_key)
-            if deliv and deliv.versions:
-                existing_vers = sorted((v.version for v in deliv.versions), reverse=True)
-                next_v = max(existing_vers) + 1
-        self.target_ver_combo.addItem(f"New Release (v{next_v:03d})", None)
-        for ev in existing_vers:
-            self.target_ver_combo.addItem(f"Add to existing v{ev:03d}/", ev)
-        dname = self.workspace.normalize_deliverable_name(self.deliverable_combo.currentText())
-        default_fname = f"{dname}_v{next_v:03d}"
-        self.deliver_name_edit.setPlaceholderText(f"Default: {default_fname}")
-        self.qe_name_edit.setPlaceholderText(f"Default: {default_fname}")
-        self.stage_name_edit.setPlaceholderText(f"Default: {default_fname}")
+        self.target_form.reload_target_versions()
 
     def _browse_existing_files(self) -> None:
-        files, _ = QFileDialog.getOpenFileNames(self, "Select Rendered Deliverable Files")
-        for f in files:
-            self.existing_files_list.addItem(f)
+        self.existing_picker.browse()
 
     def _remove_existing_file(self) -> None:
-        for it in self.existing_files_list.selectedItems():
-            self.existing_files_list.takeItem(self.existing_files_list.row(it))
+        self.existing_picker.remove_selected()
+
+    def _on_default_name_changed(self, default_name: str) -> None:
+        for edit in (self.deliver_name_edit, self.qe_name_edit, self.stage_name_edit):
+            edit.setPlaceholderText(f"Default: {default_name}")
 
     def _on_execute(self) -> None:
         pname, proot, comp, work_ver = self._current_target()

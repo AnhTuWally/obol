@@ -28,7 +28,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from obol.core.models import default_deliverables_for
 from obol.core.hub import ObolHub
 from obol.core.models import VersionBundle
 from obol.core.storage import discover_project_components, load_component_snapshot
@@ -42,6 +41,7 @@ from obol.gui.components import (
     run_with_busy_state,
 )
 from obol.gui.icons import get_icon
+from obol.gui.publish_target_form import ExistingFilesPicker, PublishTargetForm
 from obol.gui.theme import apply_studio_dark_theme
 from obol.gui.media_manager_dialog import DCCMediaManagerWidget
 from obol.plugins.media_registry import DCCMediaRegistry
@@ -349,6 +349,14 @@ class FilmCraftImportDialog(QDialog):
 
 
 
+def _fcproj_working_item(w: VersionBundle, proot: Path, comp: str) -> tuple[str, Any]:
+    """Working combo entry carrying (version, absolute .fcproj path or "")."""
+    fc_abs = (proot / comp / w.primary_file).resolve() if w.primary_file else None
+    fc_str = str(fc_abs) if (fc_abs and fc_abs.is_file()) else ""
+    lbl = f"{w.version_label} ({Path(w.primary_file).name})" if w.primary_file else w.version_label
+    return lbl, (w.version, fc_str)
+
+
 class FilmCraftExportPublishDialog(QDialog):
     """Export media, render stills, or export interchange files from FilmCraft and auto-publish into Obol."""
 
@@ -386,31 +394,26 @@ class FilmCraftExportPublishDialog(QDialog):
         hdr_row.addWidget(self.bridge_pill)
         b_layout.addLayout(hdr_row)
 
-        ctx_form = QFormLayout()
-        self.project_combo = QComboBox()
-        for p in self.hub.list_projects():
-            self.project_combo.addItem(p.name, p.local_path)
-        self.component_combo = QComboBox()
-        self.working_ver_combo = QComboBox()
-        ctx_form.addRow("Target Obol Project:", self.project_combo)
-        ctx_form.addRow("Target Component:", self.component_combo)
-        ctx_form.addRow("Source Working (.fcproj):", self.working_ver_combo)
-        b_layout.addLayout(ctx_form)
+        self.target_form = PublishTargetForm(
+            self,
+            self.hub,
+            self.workspace,
+            software="filmcraft",
+            working_label="Source Working (.fcproj):",
+            note_placeholder="Release notes (e.g., Rough cut v2, H.264 review)",
+            working_item=_fcproj_working_item,
+            empty_working_item=("v001", (1, "")),
+        )
+        self.project_combo = self.target_form.project_combo
+        self.component_combo = self.target_form.component_combo
+        self.working_ver_combo = self.target_form.working_ver_combo
+        self.deliverable_combo = self.target_form.deliverable_combo
+        self.target_ver_combo = self.target_form.target_ver_combo
+        self.note_edit = self.target_form.note_edit
+        self.tags_edit = self.target_form.tags_edit
+        b_layout.addWidget(self.target_form.context_widget)
         layout.addWidget(banner)
-
-        deliv_form = QFormLayout()
-        self.deliverable_combo = QComboBox()
-        self.deliverable_combo.setEditable(True)
-        self.target_ver_combo = QComboBox()
-        self.note_edit = QLineEdit()
-        self.note_edit.setPlaceholderText("Release notes (e.g., Rough cut v2, H.264 review)")
-        self.tags_edit = QLineEdit()
-        self.tags_edit.setPlaceholderText("comma-separated tags")
-        deliv_form.addRow("Deliverable Name:", self.deliverable_combo)
-        deliv_form.addRow("Target Version:", self.target_ver_combo)
-        deliv_form.addRow("Note:", self.note_edit)
-        deliv_form.addRow("Tags:", self.tags_edit)
-        layout.addLayout(deliv_form)
+        layout.addWidget(self.target_form.release_widget)
 
         seq_row = QHBoxLayout()
         seq_row.addWidget(QLabel("Sequence:"))
@@ -430,6 +433,7 @@ class FilmCraftExportPublishDialog(QDialog):
         self.method_combo.addItem("Media Export (Preset or Format)", "media")
         self.method_combo.addItem("Render Still Frame (PNG)", "still")
         self.method_combo.addItem("Interchange Export (XML / FCPXML / EDL / OTIO / AAF / OMF)", "interchange")
+        self.method_combo.addItem("Publish Existing Rendered File(s)...", "existing")
         method_row.addWidget(self.method_combo, 1)
         layout.addLayout(method_row)
 
@@ -506,6 +510,15 @@ class FilmCraftExportPublishDialog(QDialog):
         pi_form.addRow("Interchange Format:", self.inter_fmt_combo)
         self.method_stack.addWidget(page_inter)
 
+        # Page 3: Publish files that were already rendered (no FilmCraft needed)
+        page_existing = QFrame()
+        page_existing.setObjectName("PanelCard")
+        pe_layout = QVBoxLayout(page_existing)
+        self.existing_picker = ExistingFilesPicker(page_existing)
+        self.existing_files_list = self.existing_picker.list_widget
+        pe_layout.addWidget(self.existing_picker, 1)
+        self.method_stack.addWidget(page_existing)
+
         layout.addWidget(self.method_stack, 1)
 
         self.export_btn = QPushButton("Export && Publish")
@@ -517,21 +530,12 @@ class FilmCraftExportPublishDialog(QDialog):
 
         self.method_combo.currentIndexChanged.connect(self.method_stack.setCurrentIndex)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
-        self.project_combo.currentIndexChanged.connect(self._reload_components)
-        self.component_combo.currentIndexChanged.connect(self._reload_component_details)
         self.working_ver_combo.currentIndexChanged.connect(self._reload_sequences)
-        self.deliverable_combo.currentTextChanged.connect(self._reload_target_versions)
+        self.target_form.componentReloaded.connect(self._reload_sequences)
+        self.target_form.targetVersionsReloaded.connect(self._on_default_name_changed)
 
         self._load_presets()
-        if default_project:
-            idx = self.project_combo.findText(default_project)
-            if idx >= 0:
-                self.project_combo.setCurrentIndex(idx)
-        elif self.hub.config.last_active_project:
-            idx = self.project_combo.findText(self.hub.config.last_active_project)
-            if idx >= 0:
-                self.project_combo.setCurrentIndex(idx)
-        self._reload_components(preselect_comp=default_component)
+        self.target_form.select(default_project or self.hub.config.last_active_project, default_component)
         remember_dialog_fields(self, "filmcraft_export", {"method": self.method_combo})
 
     def _refresh_bridge_pill(self) -> None:
@@ -597,67 +601,18 @@ class FilmCraftExportPublishDialog(QDialog):
             fcproj_path = self.active_fcproj
         return pname, proot, comp, w_ver, fcproj_path
 
+    # Thin wrappers kept for callers/tests; the logic lives in PublishTargetForm
     def _reload_components(self, _idx: int = 0, preselect_comp: str = "") -> None:
-        self.component_combo.blockSignals(True)
-        self.component_combo.clear()
-        raw_root = self.project_combo.currentData()
-        if raw_root and Path(str(raw_root)).is_dir():
-            for comp in discover_project_components(Path(str(raw_root))):
-                self.component_combo.addItem(comp, comp)
-        if preselect_comp:
-            idx = self.component_combo.findData(preselect_comp)
-            if idx >= 0:
-                self.component_combo.setCurrentIndex(idx)
-        self.component_combo.blockSignals(False)
-        self._reload_component_details()
+        self.target_form.reload_components(preselect_comp=preselect_comp)
 
     def _reload_component_details(self) -> None:
-        _, proot, comp, _, _ = self._current_target()
-        self.working_ver_combo.blockSignals(True)
-        self.working_ver_combo.clear()
-        self.deliverable_combo.blockSignals(True)
-        curr_deliv = self.deliverable_combo.currentText().strip() or "main"
-        self.deliverable_combo.clear()
-        defaults = default_deliverables_for("filmcraft")
-        if proot and comp and proot.is_dir():
-            snap = load_component_snapshot(proot, comp)
-            for w in reversed(snap.working_versions):
-                fc_abs = (proot / comp / w.primary_file).resolve() if w.primary_file else None
-                fc_str = str(fc_abs) if (fc_abs and fc_abs.is_file()) else ""
-                lbl = f"{w.version_label} ({Path(w.primary_file).name})" if w.primary_file else w.version_label
-                self.working_ver_combo.addItem(lbl, (w.version, fc_str))
-            if not snap.working_versions:
-                self.working_ver_combo.addItem("v001", (1, ""))
-            existing = list(snap.published_deliverables.keys())
-            for d in list(dict.fromkeys(existing + defaults)):
-                self.deliverable_combo.addItem(d)
-        else:
-            self.working_ver_combo.addItem("v001", (1, ""))
-            for d in defaults:
-                self.deliverable_combo.addItem(d)
-        self.working_ver_combo.blockSignals(False)
-        self.deliverable_combo.setCurrentText(curr_deliv)
-        self.deliverable_combo.blockSignals(False)
-        self._reload_target_versions()
-        self._reload_sequences()
+        self.target_form.reload_component_details()
 
     def _reload_target_versions(self) -> None:
-        _, proot, comp, _, _ = self._current_target()
-        self.target_ver_combo.clear()
-        next_v = 1
-        existing_vers: list[int] = []
-        if proot and comp and proot.is_dir():
-            snap = load_component_snapshot(proot, comp)
-            deliv_key = self.workspace.normalize_deliverable_name(self.deliverable_combo.currentText())
-            deliv = snap.published_deliverables.get(deliv_key)
-            if deliv and deliv.versions:
-                existing_vers = sorted((v.version for v in deliv.versions), reverse=True)
-                next_v = max(existing_vers) + 1
-        self.target_ver_combo.addItem(f"New Release (v{next_v:03d})", None)
-        for ev in existing_vers:
-            self.target_ver_combo.addItem(f"Add to existing v{ev:03d}/", ev)
-        dname = self.workspace.normalize_deliverable_name(self.deliverable_combo.currentText())
-        self.output_name_edit.setPlaceholderText(f"Default: {dname}_v{next_v:03d}")
+        self.target_form.reload_target_versions()
+
+    def _on_default_name_changed(self, default_name: str) -> None:
+        self.output_name_edit.setPlaceholderText(f"Default: {default_name}")
 
     def _reload_sequences(self) -> None:
         """Lists sequences via the live bridge or CLI on a worker thread; stale results are discarded."""
@@ -695,6 +650,45 @@ class FilmCraftExportPublishDialog(QDialog):
             disable_widgets=[self.refresh_seq_btn],
         )
 
+    def _publish_existing_files(self, proot: Path, comp: str, work_ver: int) -> None:
+        files = self.existing_picker.files()
+        if not files:
+            QMessageBox.warning(self, "Publish Files", "Add at least one file to publish.")
+            return
+        deliv_name = self.target_form.deliverable_name()
+        target_ver = self.target_form.target_version()
+        comment = self.target_form.comment()
+        tags = self.target_form.tags()
+
+        def _work() -> VersionBundle:
+            return self.workspace.publish_version(
+                project_root=proot,
+                component_path=comp,
+                source_files=files,
+                source_working_version=work_ver,
+                comment=comment,
+                tags=tags,
+                deliverable_name=deliv_name,
+                target_version=target_ver,
+            )
+
+        def _on_success(bundle: VersionBundle) -> None:
+            self.published_bundle = bundle
+            QMessageBox.information(
+                self,
+                "Published Deliverable",
+                f"Published {comp}/published/{deliv_name}/{bundle.version_label} ({len(bundle.files)} file(s))!",
+            )
+            self.accept()
+
+        run_with_busy_state(
+            self,
+            _work,
+            on_success=_on_success,
+            on_error=lambda exc: QMessageBox.warning(self, "Publish Failed", str(exc)),
+            disable_widgets=[self.export_btn],
+        )
+
     @staticmethod
     def _extension_for_format(fmt: str) -> str:
         mapping = {
@@ -719,6 +713,10 @@ class FilmCraftExportPublishDialog(QDialog):
         pname, proot, comp, work_ver, fcproj_path = self._current_target()
         if not pname or not proot or not comp:
             QMessageBox.warning(self, "Export & Publish", "Select a valid target Obol project and component.")
+            return
+
+        if str(self.method_combo.currentData() or "") == "existing":
+            self._publish_existing_files(proot, comp, work_ver)
             return
 
         use_live = self.bridge.is_live_bridge_listening()
