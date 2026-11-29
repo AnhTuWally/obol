@@ -509,10 +509,13 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         rb_info = QVBoxLayout()
         rb_info.setSpacing(2)
         self.resolve_banner_title = QLabel("<b>Resolve Project:</b> Not linked")
-        self.resolve_banner_sub = QLabel("Link a DaVinci Resolve Project Library entry for consistent 1-click open & .drp snapshots.")
+        self.resolve_banner_sub = QLabel("Click Open in Resolve: Obol links, launches and opens the project for you.")
         self.resolve_banner_sub.setObjectName("MutedText")
+        self.resolve_banner_saved_label = QLabel("")
+        self.resolve_banner_saved_label.setObjectName("MutedText")
         rb_info.addWidget(self.resolve_banner_title)
         rb_info.addWidget(self.resolve_banner_sub)
+        rb_info.addWidget(self.resolve_banner_saved_label)
         rb_layout.addLayout(rb_info, 1)
 
         self.resolve_banner_status_pill = QLabel("Not Linked")
@@ -524,12 +527,27 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.resolve_open_btn.clicked.connect(self._action_open_resolve_project)
         rb_layout.addWidget(self.resolve_open_btn)
 
-        self.resolve_link_btn = QPushButton("Link / Create…")
+        self.resolve_cancel_wait_btn = QPushButton("Cancel")
+        self.resolve_cancel_wait_btn.setToolTip("Stop waiting for Resolve and drop the queued open request")
+        self.resolve_cancel_wait_btn.clicked.connect(lambda: self._cancel_resolve_wait())
+        self.resolve_cancel_wait_btn.setVisible(False)
+        rb_layout.addWidget(self.resolve_cancel_wait_btn)
+
+        self.resolve_save_btn = QPushButton("Save Version")
+        self.resolve_save_btn.setToolTip("Export the Resolve project as .drp into the next working/vNNN/ (Ctrl+U)")
+        self.resolve_save_btn.clicked.connect(lambda: self._action_resolve_save_version())
+        rb_layout.addWidget(self.resolve_save_btn)
+
+        # ⋯ menu: Change link / Unlink / Restore / integration settings
+        self.resolve_link_btn = QToolButton()
+        self.resolve_link_btn.setText("⋯")
         self.resolve_link_btn.setObjectName("SubtleToolButton")
-        self.resolve_link_btn.clicked.connect(self._action_link_resolve_project)
+        self.resolve_link_btn.setToolTip("More Resolve actions (change link, unlink, restore…)")
+        self.resolve_link_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.resolve_banner_menu = QMenu(self.resolve_link_btn)
+        self.resolve_banner_menu.aboutToShow.connect(self._populate_resolve_banner_menu)
+        self.resolve_link_btn.setMenu(self.resolve_banner_menu)
         rb_layout.addWidget(self.resolve_link_btn)
-        # Note: snapshotting is done by the Working tab's main button (relabelled "Snapshot .drp"
-        # for Resolve components), so the banner doesn't repeat it.
         w_layout.addWidget(self.resolve_project_banner)
 
         self.working_list = DropTreeWidget()
@@ -1150,6 +1168,8 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             "filmcraft": "FilmCraft: Offline",
         }
         self._last_resolve_state: Any = None
+        self._resolve_wait: Optional[dict[str, Any]] = None  # non-modal "Waiting for Resolve…" state
+        self._resolve_banner_note = ""
         self._reports_cache: Optional[list[Any]] = None
         self._reports_cache_ts: float = 0.0
         self._last_poll_ts: float = 0.0
@@ -1352,7 +1372,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             ("Ctrl+N", "New Project…", self.open_new_project_wizard),
             ("Ctrl+Shift+P", "Open Project Manager…", lambda: self.open_projects_and_vault_dialog(expand_storage=False)),
             ("Ctrl+Shift+N", "Add Component…", self._prompt_add_component),
-            ("Ctrl+U", "Version Up Working (Snapshot .drp for Resolve)", lambda: self._action_version_up_working()),
+            ("Ctrl+U", "Version Up Working (Save Version for Resolve)", lambda: self._action_version_up_working()),
             ("Ctrl+Shift+S", "REAPER Increment Save", self._shortcut_reaper_increment_save),
             ("Ctrl+I", "Ingest… (Working / Repo) or Publish… (Published tab)", self._action_context_ingest),
             ("Ctrl+P", "Publish Deliverable…", self._action_publish_deliverable),
@@ -2319,11 +2339,11 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self._sync_software_action_visibility(snap.software)
         self._refresh_resolve_project_banner()
         if snap.software == "resolve":
-            self.working_vup_btn.setText("Snapshot .drp")
-            self.working_vup_btn.setToolTip("Save active Resolve project and export a versioned .drp snapshot into working/vNNN/ (Ctrl+U)")
+            self.working_vup_btn.setText("Save Version")
+            self.working_vup_btn.setToolTip("Export the Resolve project as .drp into the next working/vNNN/ (Ctrl+U)")
             self.working_list.set_empty_placeholder(
-                "No .drp snapshots yet",
-                "Link a Resolve project above, then click 'Snapshot .drp' or drop a .drp file here",
+                "No saved versions yet",
+                "Click 'Open in Resolve' above, then 'Save Version' — or drop a .drp file here",
             )
         else:
             self.working_vup_btn.setText("Version Up")

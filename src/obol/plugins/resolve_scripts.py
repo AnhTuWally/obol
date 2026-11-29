@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from obol.plugins.reaper_scripts import _lua_long_str
 
-OBOL_INTEGRATION_VERSION = "1.3.2"
+OBOL_INTEGRATION_VERSION = "1.4.1"
 
 
 def render_resolve_config_lua(
@@ -808,6 +808,59 @@ function M.exec_export_current_still(res, params)
   return { output_file = M.norm_sep(out_file) }
 end
 
+-- project_bindings.json: "<db>|<folder>|<project>" -> { project_name, component_path, resolve_project, ... }.
+-- Legacy name-only keys still match. Same scoring as ResolveBridgeClient._match_binding_keys in Python.
+function M.find_binding(ctx)
+  if type(ctx) ~= "table" then return nil end
+  local name = tostring(ctx.project_name or "")
+  if name == "" then return nil end
+  local raw = M.read_file(M.CONFIG.BRIDGE_DIR .. "/project_bindings.json")
+  if not raw or raw == "" then return nil end
+  local binds = M.json.decode(raw)
+  if type(binds) ~= "table" then return nil end
+  local want_db = tostring(ctx.database_name or "")
+  local want_folder = M.norm_sep(tostring(ctx.folder_path or "")):gsub("^/+", ""):gsub("/+$", "")
+  local best, best_score = nil, -1
+  for key, entry in pairs(binds) do
+    if type(entry) == "table" and entry.project_name and entry.component_path then
+      local rname = tostring(entry.resolve_project or "")
+      local db = tostring(entry.database_name or "")
+      local folder = tostring(entry.folder_path or "")
+      if rname == "" then
+        local k = tostring(key)
+        local a, b, c = k:match("^(.-)|(.-)|(.*)$")
+        if a then db, folder, rname = a, b, c else rname = k end
+      end
+      if rname == name then
+        local score = 0
+        local pairs_to_check = { { db, want_db }, { folder, want_folder } }
+        for _, hv in ipairs(pairs_to_check) do
+          local have, want = hv[1], hv[2]
+          if score >= 0 then
+            if have ~= "" and want ~= "" then
+              if have ~= want then score = -1 else score = score + 2 end
+            elseif have == "" then
+              score = score + 1
+            end
+          end
+        end
+        if score > best_score then best, best_score = entry, score end
+      end
+    end
+  end
+  return best
+end
+
+-- True while another Obol Bridge loop is writing fresh heartbeats (prevents two loops after auto-start).
+function M.bridge_is_running(max_age)
+  local raw = M.read_file(M.CONFIG.BRIDGE_DIR .. "/state.json")
+  if not raw or raw == "" then return false end
+  local st = M.json.decode(raw)
+  if type(st) ~= "table" or st.connected == false then return false end
+  local hb = tonumber(st.heartbeat or 0) or 0
+  return hb > 0 and (os.time() - hb) <= (max_age or 4)
+end
+
 local function navigate_pm(pm, params, create_folders)
   local cur_db_name = ""
   local cur_db_type = ""
@@ -1028,6 +1081,12 @@ function M.exec_import_project_drp(res, params)
   }
 end
 
+M.PENDING_OPEN_MAX_AGE_S = 600
+
+-- Handles pending_open.json staged by Obol's "Open in Resolve". Requests older than 10 minutes are dropped
+-- (so a forgotten request can't switch projects days later). The outcome goes to
+-- outbox/pending_open_result.json (status = opened / missing / error) where Obol is waiting for it.
+-- A missing project is NOT auto-imported here: Obol shows the "Import latest saved version" chooser.
 function M.process_pending_open(res)
   local pending_path = M.CONFIG.BRIDGE_DIR .. "/pending_open.json"
   if not M.file_exists(pending_path) then return false, nil end
@@ -1038,18 +1097,35 @@ function M.process_pending_open(res)
   if type(req) ~= "table" or not req.project_name or req.project_name == "" then
     return false, nil
   end
-  local ok, result = pcall(M.exec_open_project, res, req)
-  if ok and type(result) == "table" and result.missing and req.latest_drp and M.file_exists(req.latest_drp) then
-    local ok2, res2 = pcall(M.exec_import_project_drp, res, {
-      drp_path = req.latest_drp,
-      project_name = req.project_name,
-      database_name = req.database_name,
-      database_type = req.database_type,
-      folder_path = req.folder_path,
-      open_after = true,
-    })
-    return ok2, res2
+  local created = tonumber(req.created_at or req.ts or 0) or 0
+  if created <= 0 or (os.time() - created) > M.PENDING_OPEN_MAX_AGE_S then
+    print("[Obol] Ignoring stale open request for '" .. tostring(req.project_name) .. "'.")
+    return false, nil
   end
+  local ok, result = pcall(M.exec_open_project, res, req)
+  local out = {
+    request_id = tostring(req.request_id or ""),
+    project_name = tostring(req.project_name),
+    ts = os.time(),
+  }
+  if not ok then
+    out.status = "error"
+    out.error = tostring(result)
+  elseif type(result) == "table" and result.missing then
+    out.status = "missing"
+    out.latest_drp = tostring(req.latest_drp or "")
+  elseif type(result) == "table" and result.opened then
+    out.status = "opened"
+    out.created = result.created and true or false
+    out.already_open = result.already_open and true or false
+    out.database_name = result.database_name
+    out.folder_path = result.folder_path
+  else
+    out.status = "error"
+    out.error = "Resolve did not confirm the project switch"
+  end
+  M.ensure_dir(M.CONFIG.BRIDGE_DIR .. "/outbox")
+  M.write_atomic(M.CONFIG.BRIDGE_DIR .. "/outbox/pending_open_result.json", M.json.encode(out))
   return ok, result
 end
 
@@ -1064,6 +1140,10 @@ function M.exec_export_project_drp(res, params)
   if parent then M.ensure_dir(parent) end
   if params.save_first ~= false and pm.SaveProject then
     pcall(function() pm:SaveProject() end)
+  end
+  -- ExportProject only sees projects in the current Project Manager folder: go to the linked one first.
+  if (params.database_name and params.database_name ~= "") or (params.folder_path and params.folder_path ~= "") then
+    navigate_pm(pm, params, false)
   end
   local target_proj = (params.project_name and params.project_name ~= "") and params.project_name or proj:GetName()
   local ok = pm:ExportProject(target_proj, out_file, params.with_stills_and_luts ~= false)
@@ -1088,6 +1168,47 @@ function M.dispatch(res, action, params)
   elseif action == "export_project_drp" then return M.exec_export_project_drp(res, params)
   else error("Unknown Obol Resolve action: " .. tostring(action))
   end
+end
+
+-- Save Version from inside Resolve: export the open project to tmp/ and hand it to
+-- `obol resolve register-version` (the same Python service the Obol GUI and CLI use).
+-- Returns the new working version number, or nil.
+function M.save_version(res, ctx, obol_project, component_path, comment)
+  local tmp_dir = M.CONFIG.BRIDGE_DIR .. "/tmp"
+  M.ensure_dir(tmp_dir)
+  local uid = tostring(os.time()) .. "_" .. tostring(math.random(10000, 99999))
+  local snap_path = tmp_dir .. "/save_version_" .. uid .. ".drp"
+  local ctx_file = tmp_dir .. "/save_ctx_" .. uid .. ".json"
+  local ok_exp, err_exp = pcall(M.exec_export_project_drp, res, {
+    output_file = snap_path,
+    with_stills_and_luts = true,
+    save_first = true,
+  })
+  if not ok_exp or not M.file_exists(snap_path) then
+    print("[Obol] Save Version: .drp export failed: " .. tostring(err_exp))
+    return nil
+  end
+  if type(ctx) ~= "table" then ctx = M.collect_context(res, false) end
+  M.write_atomic(ctx_file, M.json.encode(ctx))
+  local _ok, out = M.run_obol_cli({
+    "resolve", "register-version",
+    "--drp", snap_path,
+    "--context-file", ctx_file,
+    "-p", tostring(obol_project),
+    "-t", tostring(component_path),
+    "-m", tostring(comment or ""),
+    "--json",
+  }, true, false)
+  os.remove(ctx_file)
+  os.remove(snap_path)
+  local parsed = M.json.decode(out or "")
+  if type(parsed) == "table" and parsed.version then
+    print("[Obol] Saved version " .. tostring(parsed.version_label or parsed.version)
+      .. " -> " .. tostring(obol_project) .. " / " .. tostring(component_path))
+    return tonumber(parsed.version)
+  end
+  print("[Obol] Save Version failed: " .. tostring(out))
+  return nil
 end
 
 return M
@@ -1167,20 +1288,13 @@ if not raw or raw == "" then return end
 local plan = obol.json.decode(raw)
 if type(plan) ~= "table" then return end
 
+-- "Save Version first": export the open project and register it through `obol resolve register-version`
+-- (keeps metadata + link), then publish with that version as the source working version.
 if plan.drp_snapshot and type(plan.drp_snapshot) == "table" then
-  local snap_path = tmp_dir .. "/snapshot_" .. uid .. ".drp"
-  local ok_drp = pcall(obol.exec_export_project_drp, res, {
-    output_file = snap_path,
-    with_stills_and_luts = true,
-  })
-  if ok_drp and obol.file_exists(snap_path) then
-    obol.run_obol_cli({
-      "work", "ingest", snap_path,
-      "-p", plan.drp_snapshot.project_name,
-      "-t", plan.drp_snapshot.component_path,
-      "-m", plan.drp_snapshot.comment or "Resolve .drp working snapshot",
-    }, false, false)
-    os.remove(snap_path)
+  local new_ver = obol.save_version(res, ctx, plan.drp_snapshot.project_name, plan.drp_snapshot.component_path,
+    plan.drp_snapshot.comment or "Save Version before publish")
+  if new_ver and plan.sync_args and type(plan.sync_args) == "table" then
+    plan.sync_args.source_working_version = new_ver
   end
 end
 
@@ -1218,7 +1332,8 @@ end
 '''
 
 
-def render_resolve_live_bridge_lua() -> str:
+def render_resolve_start_bridge_lua() -> str:
+    """'Obol - Start Bridge': handles a pending "Open in Resolve" request, then runs the Obol Bridge loop."""
     return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
 local res = obol.get_resolve(resolve)
 if not res then return end
@@ -1232,20 +1347,44 @@ local stop_flag = bridge_dir .. "/stop.flag"
 obol.ensure_dir(bridge_dir)
 obol.ensure_dir(inbox_dir)
 obol.ensure_dir(outbox_dir)
+
+-- Resolve runs Utility scripts in a separate fuscript process that survives Resolve quitting, so an old
+-- bridge loop may still be heartbeating without a Resolve behind it. Take over instead of deferring to it:
+-- legacy loops only honour stop.flag, newer ones also exit when bridge_owner.txt no longer holds their token.
+local owner_path = bridge_dir .. "/bridge_owner.txt"
+local my_token = tostring(os.time()) .. "_" .. tostring(math.random(100000, 999999))
+if obol.bridge_is_running(6) then
+  obol.write_atomic(stop_flag, "stop\n")
+  obol.wait_sec(1.0)
+end
 os.remove(stop_flag)
+obol.write_atomic(owner_path, my_token)
+
+local function still_owner()
+  local cur = obol.read_file(owner_path)
+  return cur == nil or cur == "" or cur == my_token
+end
+
+local function resolve_alive()
+  local ok, pm = pcall(function() return res:GetProjectManager() end)
+  return ok and pm ~= nil
+end
 
 local function write_state(connected)
   local ctx = obol.collect_context(res, false)
   ctx.connected = connected
+  ctx.resolve_alive = connected
   ctx.heartbeat = os.time()
   obol.write_atomic(state_path, obol.json.encode(ctx))
 end
 
 write_state(true)
 pcall(obol.process_pending_open, res)
+print("[Obol] Obol Bridge started (stop with Workspace -> Scripts -> Obol - Stop Bridge).")
 local last_hb = os.time()
+local dead_checks = 0
 
-while not obol.file_exists(stop_flag) do
+while not obol.file_exists(stop_flag) and still_owner() do
   pcall(obol.process_pending_open, res)
   local files = {}
   local listed = obol.list_dir_files(inbox_dir)
@@ -1276,14 +1415,30 @@ while not obol.file_exists(stop_flag) do
   local now = os.time()
   if now - last_hb >= 2 then
     last_hb = now
-    pcall(write_state, true)
+    if resolve_alive() then
+      dead_checks = 0
+      pcall(write_state, true)
+    else
+      -- Resolve has quit (or the connection dropped): stop heartbeating after ~6 s so Obol sees it offline.
+      dead_checks = dead_checks + 1
+      if dead_checks >= 3 then break end
+    end
   end
   obol.wait_sec(0.2)
 end
 
-os.remove(stop_flag)
-pcall(write_state, false)
+local owned = still_owner()
+if owned then
+  os.remove(stop_flag)
+  os.remove(owner_path)
+  obol.write_atomic(state_path, obol.json.encode({ connected = false, resolve_alive = false, heartbeat = os.time() }))
+end
+print("[Obol] Obol Bridge stopped.")
 '''
+
+
+# Kept for callers that still import the old builder name.
+render_resolve_live_bridge_lua = render_resolve_start_bridge_lua
 
 
 def render_resolve_stop_bridge_lua() -> str:
@@ -1296,45 +1451,30 @@ obol.write_atomic(obol.CONFIG.BRIDGE_DIR .. "/stop.flag", "stop\n")
 def render_resolve_open_studio_lua() -> str:
     return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
 local res = obol.get_resolve(resolve)
-local proj_name = ""
-if res then
-  local ok_pm, pm = pcall(function() return res:GetProjectManager() end)
-  local proj = (ok_pm and pm) and pm:GetCurrentProject()
-  if proj then proj_name = proj:GetName() or "" end
-end
-
 local args = { "gui" }
-if proj_name ~= "" then
-  local bind_raw = obol.read_file(obol.CONFIG.BRIDGE_DIR .. "/project_bindings.json")
-  if bind_raw and bind_raw ~= "" then
-    local binds = obol.json.decode(bind_raw)
-    if type(binds) == "table" and type(binds[proj_name]) == "table" then
-      local b = binds[proj_name]
-      if b.project_name and b.project_name ~= "" then
-        args[#args + 1] = "--project"
-        args[#args + 1] = b.project_name
-      end
-      if b.component_path and b.component_path ~= "" then
-        args[#args + 1] = "--component"
-        args[#args + 1] = b.component_path
-      end
-    end
+if res then
+  local ok_ctx, ctx = pcall(obol.collect_context, res, false)
+  local b = ok_ctx and obol.find_binding(ctx) or nil
+  if b then
+    args[#args + 1] = "--project"
+    args[#args + 1] = b.project_name
+    args[#args + 1] = "--component"
+    args[#args + 1] = b.component_path
   end
 end
 obol.run_obol_cli(args, false, true)
 '''
 
 
-def render_resolve_open_linked_lua() -> str:
+def render_resolve_link_project_lua() -> str:
+    """'Obol - Link This Project': pick (or change / unlink) the Obol component for the open Resolve project."""
     return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
 local res = obol.get_resolve(resolve)
 if not res then return end
 
-local handled, result = obol.process_pending_open(res)
-if handled then
-  if type(result) == "table" and result.project_name then
-    print("[Obol] Opened Resolve project: " .. tostring(result.project_name))
-  end
+local ctx = obol.collect_context(res, false)
+if not ctx.project_name or ctx.project_name == "" then
+  print("[Obol] Open a project in Resolve first.")
   return
 end
 
@@ -1343,18 +1483,10 @@ obol.ensure_dir(tmp_dir)
 local uid = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
 local ctx_file = tmp_dir .. "/ctx_" .. uid .. ".json"
 local res_file = tmp_dir .. "/res_" .. uid .. ".json"
-
-local ctx = obol.collect_context(res, false)
-local ok_list, listing = pcall(obol.exec_list_projects, res, {})
-if ok_list and type(listing) == "table" then
-  ctx.projects = listing.projects
-  ctx.databases = listing.databases
-  ctx.folders = listing.folders
-end
 obol.write_atomic(ctx_file, obol.json.encode(ctx))
 
 obol.run_obol_cli({
-  "resolve", "ui", "--mode", "projects",
+  "resolve", "ui", "--mode", "link",
   "--context-file", ctx_file,
   "--result-file", res_file,
 }, false, false)
@@ -1363,84 +1495,111 @@ os.remove(ctx_file)
 local raw = obol.read_file(res_file)
 os.remove(res_file)
 if not raw or raw == "" then return end
-
-local plan = obol.json.decode(raw)
-if type(plan) == "table" and plan.action then
-  local ok, err = pcall(obol.dispatch, res, plan.action, plan.params or {})
-  if not ok then
-    print("[Obol] Open project error: " .. tostring(err))
-  end
+local out = obol.json.decode(raw)
+if type(out) == "table" and out.linked then
+  print("[Obol] '" .. tostring(ctx.project_name) .. "' is linked to " .. tostring(out.linked.project_name)
+    .. " / " .. tostring(out.linked.component_path))
+elseif type(out) == "table" and out.unlinked then
+  print("[Obol] '" .. tostring(ctx.project_name) .. "' is no longer linked to an Obol component.")
 end
 '''
 
 
-def render_resolve_snapshot_drp_lua() -> str:
+def render_resolve_save_version_lua() -> str:
+    """'Obol - Save Version': export the open project as .drp into the linked component's next working/vNNN."""
     return _load_lib_preamble("Obol/obol_resolve_lib.lua") + r'''
 local res = obol.get_resolve(resolve)
 if not res then return end
 
-local pm, _r = obol.get_pm(res)
-res = _r or res
-local proj = pm and pm:GetCurrentProject()
-if not proj then
+local ctx = obol.collect_context(res, false)
+if not ctx.project_name or ctx.project_name == "" then
   print("[Obol] No DaVinci Resolve project is currently open.")
   return
 end
 
-local proj_name = proj:GetName() or ""
-local bind_raw = obol.read_file(obol.CONFIG.BRIDGE_DIR .. "/project_bindings.json")
-local binding = nil
-if bind_raw and bind_raw ~= "" then
-  local binds = obol.json.decode(bind_raw)
-  if type(binds) == "table" and type(binds[proj_name]) == "table" then
-    binding = binds[proj_name]
-  end
-end
-
-if not binding or not binding.project_name or not binding.component_path then
-  print("[Obol] Resolve project '" .. proj_name .. "' is not linked to an Obol component. Opening Export/Link dialog...")
+local binding = obol.find_binding(ctx)
+if not binding then
+  -- Not linked yet: let the user pick the component first (same picker as 'Obol - Link This Project').
   local tmp_dir = obol.CONFIG.BRIDGE_DIR .. "/tmp"
   obol.ensure_dir(tmp_dir)
   local uid = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
   local ctx_file = tmp_dir .. "/ctx_" .. uid .. ".json"
-  local ctx = obol.collect_context(res, false)
+  local res_file = tmp_dir .. "/res_" .. uid .. ".json"
   obol.write_atomic(ctx_file, obol.json.encode(ctx))
-  obol.run_obol_cli({ "resolve", "ui", "--mode", "projects", "--context-file", ctx_file }, false, false)
+  obol.run_obol_cli({
+    "resolve", "ui", "--mode", "link",
+    "--context-file", ctx_file,
+    "--result-file", res_file,
+  }, false, false)
   os.remove(ctx_file)
+  os.remove(res_file)
+  binding = obol.find_binding(ctx)
+end
+if not binding then
+  print("[Obol] '" .. tostring(ctx.project_name) .. "' is not linked to an Obol component. Nothing saved.")
   return
 end
 
-local tmp_dir = obol.CONFIG.BRIDGE_DIR .. "/tmp"
-obol.ensure_dir(tmp_dir)
-local uid = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999))
-local snap_path = tmp_dir .. "/snapshot_" .. uid .. ".drp"
-local ok_exp, err_exp = pcall(obol.exec_export_project_drp, res, {
-  output_file = snap_path,
-  with_stills_and_luts = true,
-  save_first = true,
-})
-if not ok_exp or not obol.file_exists(snap_path) then
-  print("[Obol] Snapshot export failed: " .. tostring(err_exp))
-  return
-end
-
-obol.run_obol_cli({
-  "work", "ingest", snap_path,
-  "-p", binding.project_name,
-  "-t", binding.component_path,
-  "-m", "Resolve .drp snapshot (" .. proj_name .. ")",
-}, false, false)
-os.remove(snap_path)
-print("[Obol] Saved .drp snapshot to " .. binding.project_name .. " / " .. binding.component_path)
+obol.save_version(res, ctx, binding.project_name, binding.component_path, "")
 '''
 
 
+def render_resolve_autostart_scriptlib(start_bridge_path: str, marker_path: str) -> str:
+    """EXPERIMENTAL (unverified on Resolve Free): a Fusion `.scriptlib` that Resolve may run at startup.
+
+    It writes a diagnostic marker (so the Integrations page can tell whether it ever ran) and asks Fusion to
+    run 'Obol - Start Bridge' asynchronously so the bridge loop does not block Resolve's startup.
+    """
+    from obol.plugins.reaper_scripts import _lua_long_str as _ls
+
+    return "\n".join([
+        AUTOSTART_BEGIN_MARKER,
+        "-- Auto-generated by Obol. EXPERIMENTAL: starts the Obol Bridge when DaVinci Resolve opens.",
+        "-- Remove it with Obol -> DCC Integrations -> DaVinci Resolve (untick auto-start and reinstall).",
+        "pcall(function()",
+        f"  local marker = {_ls(marker_path)}",
+        f"  local script = {_ls(start_bridge_path)}",
+        "  local host = fusion or fu or (app and app.GetFusion and app:GetFusion()) or nil",
+        "  local r = nil",
+        "  if type(Resolve) == 'function' then local ok, v = pcall(Resolve); if ok then r = v end end",
+        "  if not r and resolve then r = resolve end",
+        "  local launched = false",
+        "  if host and host.RunScript then",
+        "    local ok = pcall(function() host:RunScript(script) end)",
+        "    launched = ok and true or false",
+        "  end",
+        "  local f = io.open(marker, 'wb')",
+        "  if f then",
+        "    f:write('{\"ran_at\":' .. tostring(os.time()) .. ',\"resolve_reachable\":' .. tostring(r ~= nil)",
+        "      .. ',\"fusion_host\":' .. tostring(host ~= nil) .. ',\"bridge_launched\":' .. tostring(launched) .. '}')",
+        "    f:close()",
+        "  end",
+        "end)",
+        AUTOSTART_END_MARKER,
+        "",
+    ])
+
+
+AUTOSTART_BEGIN_MARKER = "-- BEGIN OBOL BRIDGE AUTOSTART"
+AUTOSTART_END_MARKER = "-- END OBOL BRIDGE AUTOSTART"
+AUTOSTART_SCRIPTLIB_NAME = "Obol_AutoStart.scriptlib"
+
+START_BRIDGE_SCRIPT = "Obol - Start Bridge.lua"
+
+# Menu names follow the Obol vocabulary: Open in Resolve / Link / Obol Bridge / Save Version / Restore.
 RESOLVE_UTILITY_SCRIPTS: dict[str, object] = {
-    "Obol - Open Linked Project.lua": render_resolve_open_linked_lua,
-    "Obol - Snapshot Working .drp.lua": render_resolve_snapshot_drp_lua,
+    START_BRIDGE_SCRIPT: render_resolve_start_bridge_lua,
+    "Obol - Link This Project.lua": render_resolve_link_project_lua,
+    "Obol - Save Version.lua": render_resolve_save_version_lua,
     "Obol - Load Media into Media Pool.lua": render_resolve_import_action_lua,
     "Obol - Export and Publish.lua": render_resolve_publish_action_lua,
-    "Obol - Live Bridge.lua": render_resolve_live_bridge_lua,
     "Obol - Stop Bridge.lua": render_resolve_stop_bridge_lua,
     "Obol - Open Obol Studio.lua": render_resolve_open_studio_lua,
 }
+
+# Script names from earlier Obol versions; the installer deletes them on (re)install and uninstall.
+LEGACY_RESOLVE_UTILITY_SCRIPTS: tuple[str, ...] = (
+    "Obol - Open Linked Project.lua",
+    "Obol - Snapshot Working .drp.lua",
+    "Obol - Live Bridge.lua",
+)

@@ -317,7 +317,8 @@ class ObolWorkspace:
         if snapshot.software == "resolve" and seed_path is None and (src_primary is None or not src_primary.is_file()):
             raise RuntimeError(
                 "DaVinci Resolve manages projects inside its Project Library database rather than standalone files. "
-                "Link/open a Resolve project and use 'Snapshot .drp' (or ingest an existing .drp file) to create a working snapshot."
+                "Click 'Open in Resolve' to link a Resolve project, then use 'Save Version' (or ingest an existing "
+                ".drp file) to store it as a working version."
             )
 
         ctx = TaskContext(
@@ -402,6 +403,23 @@ class ObolWorkspace:
         ProjectIndex(project_root).index_component(snapshot)
         return bundle
 
+    @staticmethod
+    def next_working_version_number(snapshot: ComponentSnapshot, comp_dir: Path) -> int:
+        """Next free working version: above every registered version AND every `working/vNNN/` folder on disk.
+
+        A stray folder left behind by a crashed save (e.g. `working/v005/` without metadata) is never reused.
+        """
+        registered = [v.version for v in snapshot.working_versions]
+        disk_vers: list[int] = []
+        working_root = comp_dir / "working"
+        if working_root.is_dir():
+            for child in working_root.iterdir():
+                if child.is_dir():
+                    m = re.match(r"^v(\d+)$", child.name, re.IGNORECASE)
+                    if m:
+                        disk_vers.append(int(m.group(1)))
+        return max(registered + disk_vers, default=0) + 1
+
     def prepare_next_working_version(
         self,
         project_root: Path,
@@ -416,16 +434,8 @@ class ObolWorkspace:
         profile = self.hub.get_software_profile(snapshot.software)
 
         existing_vers = {v.version: v for v in snapshot.working_versions}
-        disk_vers: list[int] = []
         working_root = comp_dir / "working"
-        if working_root.is_dir():
-            for child in working_root.iterdir():
-                if child.is_dir():
-                    m = re.match(r"^v(\d+)$", child.name, re.IGNORECASE)
-                    if m:
-                        disk_vers.append(int(m.group(1)))
-
-        next_ver_num = max(list(existing_vers.keys()) + disk_vers, default=0) + 1
+        next_ver_num = self.next_working_version_number(snapshot, comp_dir)
         ver_label = f"v{next_ver_num:03d}"
         target_ver_dir = working_root / ver_label
         target_ver_dir.mkdir(parents=True, exist_ok=True)
@@ -613,7 +623,7 @@ class ObolWorkspace:
         """Links (or unlinks) an Obol component to a DaVinci Resolve Project Library entry."""
         norm_comp = normalize_rel_path(component_path)
         snapshot = load_component_snapshot(project_root, norm_comp)
-        prev_name = snapshot.resolve_link.project_name if snapshot.resolve_link else ""
+        prev_link = snapshot.resolve_link
         cleaned = (
             ResolveProjectLink(
                 project_name=link.project_name.strip(),
@@ -648,12 +658,29 @@ class ObolWorkspace:
 
                 bridge = ResolveBridgeClient(self.hub, allow_studio_api=False)
                 pconf = self.load_project_config(project_root)
-                if prev_name and (cleaned is None or prev_name != cleaned.project_name):
-                    existing_b = bridge.get_project_binding(prev_name)
-                    if existing_b and existing_b.get("project_name") == pconf.name and existing_b.get("component_path") == norm_comp:
-                        bridge.remove_project_binding(prev_name)
+                # Reverse map (db|folder|name -> component) read by the in-Resolve scripts.
+                if prev_link is not None and prev_link.project_name:
+                    prev_key = bridge.binding_key(prev_link.project_name, prev_link.database_name, prev_link.folder_path)
+                    new_key = (
+                        bridge.binding_key(cleaned.project_name, cleaned.database_name, cleaned.folder_path)
+                        if cleaned is not None
+                        else ""
+                    )
+                    if prev_key != new_key:
+                        bridge.remove_project_binding(
+                            prev_link.project_name,
+                            database_name=prev_link.database_name,
+                            folder_path=prev_link.folder_path,
+                            only_if_component=(pconf.name, norm_comp),
+                        )
                 if cleaned is not None:
-                    bridge.set_project_binding(cleaned.project_name, pconf.name, norm_comp)
+                    bridge.set_project_binding(
+                        cleaned.project_name,
+                        pconf.name,
+                        norm_comp,
+                        database_name=cleaned.database_name,
+                        folder_path=cleaned.folder_path,
+                    )
             except Exception:
                 pass
 
@@ -715,7 +742,7 @@ class ObolWorkspace:
         plugin = self.hub.plugin_registry.get(profile.plugin)
 
         existing_vers = {v.version: v for v in snapshot.working_versions}
-        next_ver_num = max(existing_vers.keys(), default=0) + 1
+        next_ver_num = self.next_working_version_number(snapshot, comp_dir)
         ver_label = f"v{next_ver_num:03d}"
         target_ver_dir = comp_dir / "working" / ver_label
         target_ver_dir.mkdir(parents=True, exist_ok=True)
@@ -819,18 +846,16 @@ class ObolWorkspace:
                 if next_ver_num not in used_list:
                     used_list.append(next_ver_num)
 
-        evt = append_event(
-            project_root,
-            norm_comp,
-            "WORKING_INGESTED",
-            {
-                "version": next_ver_num,
-                "parent_version": bundle.parent_version,
-                "folder_rel": folder_rel,
-                "primary_file": primary_rel,
-                "comment": bundle.comment,
-            },
-        )
+        ingest_payload: dict[str, Any] = {
+            "version": next_ver_num,
+            "parent_version": bundle.parent_version,
+            "folder_rel": folder_rel,
+            "primary_file": primary_rel,
+            "comment": bundle.comment,
+        }
+        if bundle.custom:
+            ingest_payload["custom"] = dict(bundle.custom)
+        evt = append_event(project_root, norm_comp, "WORKING_INGESTED", ingest_payload)
         snapshot.last_event_id = evt.id
         save_component_snapshot(project_root, snapshot)
         ProjectIndex(project_root).index_component(snapshot)

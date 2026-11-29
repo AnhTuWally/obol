@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QMenu,
 )
 
+from obol.core.storage import load_component_snapshot
 from obol.gui.component_tree import (
     KIND_ROLE,
     PATH_ROLE,
@@ -81,12 +82,38 @@ class ContextMenusMixin:
         act_down.setIcon(get_icon("arrow_down", TEXT_SECONDARY, ICON_SM))
         act_down.setEnabled(self.component_tree.can_move_item(item, +1))
         menu.addSeparator()
+        act_r_open = act_r_save = act_r_link = act_r_unlink = None
+        r_snap = None
+        if self.active_project_root:
+            try:
+                r_snap = load_component_snapshot(self.active_project_root, raw_path)
+            except Exception:
+                r_snap = None
+        if r_snap is not None and r_snap.software == "resolve":
+            r_linked = bool(r_snap.resolve_link and r_snap.resolve_link.project_name)
+            act_r_open = menu.addAction("Open in Resolve")
+            act_r_save = menu.addAction("Save Version")
+            act_r_link = menu.addAction("Change Resolve Link…" if r_linked else "Link to Resolve Project…")
+            act_r_unlink = menu.addAction("Unlink Resolve Project…") if r_linked else None
+            menu.addSeparator()
         act_open = menu.addAction("Open Folder in Explorer")
         act_copy = menu.addAction("Copy Folder Path")
         act_cap = menu.addAction("Capture as Component Template…")
         menu.addSeparator()
         act_del = menu.addAction("Delete Component…")
         chosen = menu.exec(self.component_tree.viewport().mapToGlobal(pos))
+        if chosen is not None and chosen in (act_r_open, act_r_save, act_r_link, act_r_unlink):
+            if raw_path != self.active_component_path:
+                self.component_tree.setCurrentItem(item)  # Resolve actions work on the active component
+            if chosen == act_r_open:
+                self._action_open_resolve_project()
+            elif chosen == act_r_save:
+                self._action_resolve_save_version()
+            elif chosen == act_r_link:
+                self._action_change_resolve_link()
+            elif chosen == act_r_unlink:
+                self._action_unlink_resolve_project()
+            return
         if chosen == act_custom:
             self._customize_component_appearance(raw_path)
         elif chosen == act_up:
@@ -112,13 +139,13 @@ class ContextMenusMixin:
         ver = int(item.data(0, Qt.ItemDataRole.UserRole))
         is_resolve = bool(self.active_snapshot and self.active_snapshot.software == "resolve")
         menu = QMenu(self)
-        act_open = menu.addAction("Open Linked Project in Resolve" if is_resolve else f"Open v{ver:03d}")
-        act_resolve_restore = (
-            menu.addAction(f"Restore / Import v{ver:03d} Snapshot into Resolve…")
-            if is_resolve
-            else None
+        act_open = menu.addAction("Open in Resolve" if is_resolve else f"Open v{ver:03d}")
+        act_resolve_restore = menu.addAction(f"Restore v{ver:03d}…") if is_resolve else None
+        r_linked = bool(is_resolve and self.active_snapshot and self.active_snapshot.resolve_link)
+        act_resolve_link = (
+            menu.addAction("Change Resolve Link…" if r_linked else "Link to Resolve Project…") if is_resolve else None
         )
-        act_resolve_link = menu.addAction("Link / Create Resolve Project…") if is_resolve else None
+        act_resolve_unlink = menu.addAction("Unlink Resolve Project…") if r_linked else None
         is_reaper = bool(self.active_snapshot and self.active_snapshot.software == "reaper")
         act_open_tab = menu.addAction(f"Open v{ver:03d} in New REAPER Tab") if is_reaper else None
         act_reaper_imp = menu.addAction("Import Assets into REAPER…") if is_reaper else None
@@ -137,7 +164,7 @@ class ContextMenusMixin:
         is_fc = bool(self.active_snapshot and self.active_snapshot.software == "filmcraft")
         act_fc_imp = menu.addAction("Import Media into FilmCraft…") if is_fc else None
         act_fc_pub = menu.addAction("Export && Publish from FilmCraft…") if is_fc else None
-        act_vup = menu.addAction("Snapshot .drp from Resolve" if is_resolve else f"Version Up from v{ver:03d}")
+        act_vup = menu.addAction("Save Version" if is_resolve else f"Version Up from v{ver:03d}")
         act_pub = menu.addAction(f"Publish from v{ver:03d}…")
         act_seed = menu.addAction("Save as Working Seed Template…")
         menu.addSeparator()
@@ -155,7 +182,9 @@ class ContextMenusMixin:
         elif act_resolve_restore is not None and chosen == act_resolve_restore:
             self._action_restore_resolve_snapshot(ver)
         elif act_resolve_link is not None and chosen == act_resolve_link:
-            self._action_link_resolve_project()
+            self._action_change_resolve_link()
+        elif act_resolve_unlink is not None and chosen == act_resolve_unlink:
+            self._action_unlink_resolve_project()
         elif act_open_tab is not None and chosen == act_open_tab:
             self._action_launch_working(ver, new_tab=True)
         elif act_reaper_imp is not None and chosen == act_reaper_imp:

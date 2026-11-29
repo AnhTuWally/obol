@@ -387,6 +387,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_dinst.add_argument("--scripts-dir", help="Override Resolve Fusion/Scripts directory")
     p_dinst.add_argument("--exe", default="", help="Optional path to Resolve executable")
     p_dinst.add_argument("--no-studio-api", action="store_true", help="Skip external Studio Python API check")
+    p_dauto = p_dinst.add_mutually_exclusive_group()
+    p_dauto.add_argument(
+        "--auto-start-bridge",
+        dest="auto_start_bridge",
+        action="store_const",
+        const=True,
+        default=None,
+        help="EXPERIMENTAL: also install a .scriptlib that tries to start the Obol Bridge when Resolve opens",
+    )
+    p_dauto.add_argument(
+        "--no-auto-start-bridge",
+        dest="auto_start_bridge",
+        action="store_const",
+        const=False,
+        help="Remove the experimental auto-start .scriptlib",
+    )
     p_dinst.add_argument("--json", action="store_true", help="Output JSON")
 
     p_duninst = dvr_sub.add_parser("uninstall", help="Remove Obol Lua scripts from DaVinci Resolve")
@@ -418,7 +434,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_dsync.add_argument("--json", action="store_true", help="Output JSON")
 
     p_dui = dvr_sub.add_parser("ui", help="Launch a focused Obol PySide6 companion dialog for DaVinci Resolve")
-    p_dui.add_argument("--mode", choices=["import", "publish", "setup", "projects"], required=True, help="Companion dialog mode")
+    p_dui.add_argument(
+        "--mode", choices=["import", "publish", "setup", "projects", "link"], required=True, help="Companion dialog mode"
+    )
     p_dui.add_argument("--context-file", default="", help="Path to JSON session context exported by Resolve Lua")
     p_dui.add_argument("--result-file", default="", help="Path to write execution plan JSON back to Resolve Lua")
     p_dui.add_argument("-p", "--project", default="", help="Project name override")
@@ -442,12 +460,34 @@ def build_parser() -> argparse.ArgumentParser:
     p_dopen.add_argument("--no-studio-api", action="store_true", help="Skip external Studio Python API check")
     p_dopen.add_argument("--json", action="store_true", help="Output JSON")
 
-    p_dsnap = dvr_sub.add_parser("snapshot", help="Save & export the live Resolve project as a versioned .drp in working/vNNN/")
-    p_dsnap.add_argument("-p", "--project", help="Obol project name or code")
-    p_dsnap.add_argument("-t", "--task", required=True, help="Obol component path")
-    p_dsnap.add_argument("-m", "--comment", default="", help="Snapshot comment")
-    p_dsnap.add_argument("--no-studio-api", action="store_true", help="Skip external Studio Python API check")
-    p_dsnap.add_argument("--json", action="store_true", help="Output JSON")
+    for save_cmd, save_help in (
+        ("save-version", "Save Version: export the linked Resolve project as .drp into the next working/vNNN/"),
+        ("snapshot", "Alias of save-version (kept for older scripts)"),
+    ):
+        p_dsnap = dvr_sub.add_parser(save_cmd, help=save_help)
+        p_dsnap.add_argument("-p", "--project", help="Obol project name or code")
+        p_dsnap.add_argument("-t", "--task", required=True, help="Obol component path")
+        p_dsnap.add_argument("-m", "--comment", default="", help="Version comment")
+        p_dsnap.add_argument(
+            "--on-mismatch",
+            choices=["error", "switch", "current"],
+            default="error",
+            help="When Resolve has a different project open: error (default), switch to the linked one, or save the open one",
+        )
+        p_dsnap.add_argument("--no-studio-api", action="store_true", help="Skip external Studio Python API check")
+        p_dsnap.add_argument("--json", action="store_true", help="Output JSON")
+
+    p_dreg = dvr_sub.add_parser(
+        "register-version",
+        help="Register a .drp exported inside Resolve as the next working version (used by the Obol Lua scripts)",
+    )
+    p_dreg.add_argument("--drp", required=True, help="Path to the exported .drp (moved into working/vNNN/ unless --copy)")
+    p_dreg.add_argument("--context-file", default="", help="JSON session context written by the Resolve Lua script")
+    p_dreg.add_argument("-p", "--project", help="Obol project name or code")
+    p_dreg.add_argument("-t", "--task", required=True, help="Obol component path")
+    p_dreg.add_argument("-m", "--comment", default="", help="Version comment")
+    p_dreg.add_argument("--copy", action="store_true", help="Copy the .drp instead of moving it")
+    p_dreg.add_argument("--json", action="store_true", help="Output JSON")
 
     p_drest = dvr_sub.add_parser("restore", help="Import a working/vNNN/*.drp snapshot into Resolve under a new project name")
     p_drest.add_argument("-p", "--project", help="Obol project name or code")
@@ -457,6 +497,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_drest.add_argument("--folder", default="", help="Optional target Resolve Project Manager folder")
     p_drest.add_argument("--no-open", action="store_true", help="Import without opening the restored project immediately")
     p_drest.add_argument("--relink", action="store_true", help="Re-link this Obol component to the restored Resolve project")
+    p_drest.add_argument(
+        "--rollback",
+        action="store_true",
+        help="Roll back: import as a new project, relink to it and save it as the next working version",
+    )
     p_drest.add_argument("--no-studio-api", action="store_true", help="Skip external Studio Python API check")
     p_drest.add_argument("--json", action="store_true", help="Output JSON")
 
@@ -1617,6 +1662,7 @@ def run_cli(argv: Optional[list[str]] = None, hub: Optional[ObolHub] = None) -> 
                 scripts_dir=sdir,
                 executable_override=args.exe,
                 allow_studio_api=allow_studio,
+                auto_start_bridge=args.auto_start_bridge,
             )
             if args.json:
                 print(json.dumps({"ok": True, "status": st}))
@@ -1727,106 +1773,92 @@ def run_cli(argv: Optional[list[str]] = None, hub: Optional[ObolHub] = None) -> 
                 print(f"Resolve open ({res.get('mode')}): {snap.resolve_link.project_name}")
             return 0
 
-        if args.resolve_cmd == "snapshot":
-            from obol.core.models import ResolveProjectLink
-            from obol.core.storage import load_component_snapshot
+        if args.resolve_cmd in ("snapshot", "save-version", "register-version"):
+            from obol.plugins.resolve_snapshot import save_resolve_version
 
-            snap = load_component_snapshot(proot, args.task)
-            bridge = ResolveBridgeClient(active_hub, allow_studio_api=allow_studio)
-            rst = bridge.get_state()
-            tmp_drp = bridge.tmp_dir / f"{snap.component_path.split('/')[-1]}_snapshot.drp"
-            bridge.export_project_drp(tmp_drp, with_stills_and_luts=True, save_first=True)
-            proj_label = rst.project_name or (snap.resolve_link.project_name if snap.resolve_link else "Resolve")
-            custom_meta = {
-                k: v
-                for k, v in {
-                    "resolve_project": proj_label,
-                    "resolve_database": rst.database_name,
-                    "resolve_folder": rst.folder_path,
-                    "resolve_timeline": rst.timeline_name,
-                }.items()
-                if v
-            }
-            bundle = ws.ingest_working_files(
-                project_root=proot,
-                component_path=args.task,
-                source_paths=[tmp_drp],
-                comment=args.comment or f"Resolve .drp snapshot ({proj_label})",
-                copy_mode="move",
-                custom=custom_meta,
-            )
-            if snap.resolve_link is None and rst.project_name:
-                ws.set_resolve_link(
+            if args.resolve_cmd == "register-version":
+                ctx_data: dict[str, Any] = {}
+                if args.context_file and Path(args.context_file).is_file():
+                    try:
+                        loaded = json.loads(Path(args.context_file).read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict):
+                            ctx_data = loaded
+                    except (OSError, json.JSONDecodeError):
+                        ctx_data = {}
+                bundle = save_resolve_version(
+                    ws,
+                    None,
                     proot,
                     args.task,
-                    ResolveProjectLink(
-                        project_name=rst.project_name,
-                        database_name=rst.database_name,
-                        database_type=rst.database_type,
-                        folder_path=rst.folder_path,
-                    ),
+                    comment=args.comment,
+                    drp_path=Path(args.drp),
+                    context=ctx_data,
+                    copy_mode="copy" if args.copy else "move",
                 )
+            else:
+                from obol.plugins.resolve_snapshot import ResolveOfflineError, ResolveProjectMismatchError
+
+                bridge = ResolveBridgeClient(active_hub, allow_studio_api=allow_studio)
+                try:
+                    bundle = save_resolve_version(
+                        ws, bridge, proot, args.task, comment=args.comment, on_mismatch=args.on_mismatch
+                    )
+                except (ResolveOfflineError, ResolveProjectMismatchError) as exc:
+                    raise SystemExit(f"Error: {exc}")
             out = {
                 "ok": True,
                 "version": bundle.version,
                 "version_label": bundle.version_label,
                 "primary_file": bundle.primary_file,
-                "resolve_project": proj_label,
+                "resolve_project": str(bundle.custom.get("resolve_project", "")),
+                "custom": dict(bundle.custom),
             }
             if args.json:
                 print(json.dumps(out))
             else:
-                print(f"Saved Resolve .drp snapshot -> {bundle.primary_file}")
+                print(f"Saved version {bundle.version_label} -> {bundle.primary_file}")
             return 0
 
         if args.resolve_cmd == "restore":
             from obol.core.models import ResolveProjectLink
             from obol.core.storage import load_component_snapshot
+            from obol.plugins.resolve_snapshot import restore_resolve_version
 
             snap = load_component_snapshot(proot, args.task)
             if not snap.working_versions:
-                raise SystemExit(f"Error: Component '{args.task}' has no working .drp snapshots.")
-            bundle = (
-                next((v for v in snap.working_versions if v.version == args.version), None)
-                if args.version is not None
-                else snap.working_versions[-1]
-            )
-            if bundle is None or not bundle.primary_file:
-                raise SystemExit(f"Error: Working version v{args.version or 0:03d} not found.")
-            drp_path = (proot / snap.component_path / bundle.primary_file).resolve()
-            if not drp_path.is_file():
-                raise SystemExit(f"Error: .drp file not found on disk: {drp_path}")
-            base_name = (
-                snap.resolve_link.project_name
-                if snap.resolve_link and snap.resolve_link.project_name
-                else ws.default_resolve_project_name(proot, args.task)
-            )
-            target_name = args.as_name.strip() or f"{base_name}_{bundle.version_label}"
-            target_folder = args.folder.strip() or (snap.resolve_link.folder_path if snap.resolve_link else "")
+                raise SystemExit(f"Error: Component '{args.task}' has no saved .drp versions.")
+            version = args.version if args.version is not None else snap.working_versions[-1].version
             bridge = ResolveBridgeClient(active_hub, allow_studio_api=allow_studio)
-            res = bridge.import_project_drp(
-                drp_path,
-                target_name,
-                database_name=(snap.resolve_link.database_name if snap.resolve_link else ""),
-                database_type=(snap.resolve_link.database_type if snap.resolve_link else ""),
-                folder_path=target_folder,
-                open_after=not args.no_open,
-            )
-            if args.relink:
+            try:
+                res = restore_resolve_version(
+                    ws,
+                    bridge,
+                    proot,
+                    args.task,
+                    version,
+                    mode="rollback" if args.rollback else "copy",
+                    target_name=args.as_name,
+                    folder_path=(args.folder.strip() or None),
+                    open_after=not args.no_open,
+                )
+            except FileNotFoundError as exc:
+                raise SystemExit(f"Error: {exc}")
+            if args.relink and not args.rollback:
                 ws.set_resolve_link(
                     proot,
                     args.task,
                     ResolveProjectLink(
-                        project_name=target_name,
+                        project_name=res["project_name"],
                         database_name=(snap.resolve_link.database_name if snap.resolve_link else ""),
                         database_type=(snap.resolve_link.database_type if snap.resolve_link else ""),
-                        folder_path=target_folder,
+                        folder_path=(args.folder.strip() or (snap.resolve_link.folder_path if snap.resolve_link else "")),
                     ),
                 )
             if args.json:
                 print(json.dumps(res))
             else:
-                print(f"Restored {bundle.version_label} into Resolve as '{target_name}'")
+                verb = "Rolled back to" if args.rollback else "Restored"
+                print(f"{verb} v{version:03d} in Resolve as '{res['project_name']}'")
             return 0
 
         if args.resolve_cmd == "prepare-publish":
@@ -2192,7 +2224,8 @@ def run_cli(argv: Optional[list[str]] = None, hub: Optional[ObolHub] = None) -> 
                 args.dcc,
                 target_dir=tdir,
                 executable=args.exe,
-                options={"auto_start_bridge": not args.no_autostart},
+                # --no-autostart is the REAPER __startup.lua hook; Resolve keeps its (experimental) auto-start as is
+                options=({"auto_start_bridge": not args.no_autostart} if args.dcc == "reaper" else {}),
             )
             if args.json:
                 print(json.dumps({"ok": True, "integration": rep.to_dict()}))

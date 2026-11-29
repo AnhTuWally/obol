@@ -396,9 +396,19 @@ class IntegrationsManagerDialog(QDialog):
         self.target_dir_label.setText(rep.target_dir_label)
         self.target_dir_edit.setText(rep.target_dir)
         self.exe_edit.setText(rep.executable)
-        self.autostart_chk.setVisible(key == "reaper")
+        self.autostart_chk.setVisible(key in ("reaper", "resolve"))
         if key == "reaper":
+            self.autostart_chk.setText("Auto-start Obol Bridge on REAPER launch (Scripts/__startup.lua)")
+            self.autostart_chk.setToolTip("")
             self.autostart_chk.setChecked(bool(rep.extra.get("startup_hook_installed", True)) or not rep.installed)
+        elif key == "resolve":
+            self.autostart_chk.setText("Auto-start Obol Bridge when Resolve opens (experimental, unverified on Resolve Free)")
+            self.autostart_chk.setToolTip(
+                "Installs Fusion/Scripts/Obol_AutoStart.scriptlib. Resolve may or may not run it at startup — "
+                "the 'Auto-Start Bridge' health row shows whether it ran. Off: run Workspace → Scripts → "
+                "Obol - Start Bridge once per Resolve session."
+            )
+            self.autostart_chk.setChecked(bool(rep.extra.get("autostart_installed", False)))
 
         # Quick folder buttons
         while self.quick_links_layout.count():
@@ -425,10 +435,14 @@ class IntegrationsManagerDialog(QDialog):
         if is_resolve:
             bindings = dict(rep.extra.get("bindings") or {})
             self.bindings_table.setRowCount(0)
-            for rproj, info in sorted(bindings.items()):
+            for rkey, info in sorted(bindings.items()):
                 r = self.bindings_table.rowCount()
                 self.bindings_table.insertRow(r)
-                self.bindings_table.setItem(r, 0, QTableWidgetItem(rproj))
+                loc = " / ".join(p for p in (info.get("database_name", ""), info.get("folder_path", "")) if p)
+                label = str(info.get("resolve_project") or rkey) + (f"  ({loc})" if loc else "")
+                key_item = QTableWidgetItem(label)
+                key_item.setData(Qt.ItemDataRole.UserRole, rkey)
+                self.bindings_table.setItem(r, 0, key_item)
                 self.bindings_table.setItem(r, 1, QTableWidgetItem(str(info.get("project_name", ""))))
                 self.bindings_table.setItem(r, 2, QTableWidgetItem(str(info.get("component_path", ""))))
             self.remove_binding_btn.setEnabled(bool(bindings))
@@ -552,7 +566,7 @@ class IntegrationsManagerDialog(QDialog):
         item = self.bindings_table.item(row, 0)
         if not item:
             return
-        rproj = item.text()
+        rproj = str(item.data(Qt.ItemDataRole.UserRole) or item.text())
         if confirm and not confirm_destructive_action(
             self,
             "Remove Resolve Binding",

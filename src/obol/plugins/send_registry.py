@@ -320,7 +320,7 @@ class ResolveSendTarget:
                 False,
                 "DaVinci Resolve is not currently connected.\n\n"
                 "Inside Resolve, run Workspace → Scripts → Utility → Obol - Load Media into Media Pool "
-                "(or start Obol - Live Bridge in Resolve for direct GUI push).",
+                "(or run Workspace → Scripts → Obol - Start Bridge in Resolve for direct GUI push).",
                 offline_hint=True,
             )
         bin_path = f"Obol/{ctx.component_path}" if ctx.component_path else ""

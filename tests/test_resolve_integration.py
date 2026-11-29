@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
@@ -9,29 +10,43 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from contextlib import redirect_stdout
 from unittest.mock import patch
 from typing import Any
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from obol.cli.main import run_cli
 from obol.core.hub import ObolHub
 from obol.core.models import ResolveProjectLink, default_software_profiles
-from obol.core.storage import load_component_snapshot
+from obol.core.storage import load_component_snapshot, read_component_history
 from obol.core.workspace import ObolWorkspace
 from obol.gui.app import ObolMainWindow
 from obol.gui.resolve_dialogs import (
     ResolveExportPublishDialog,
     ResolveImportDialog,
+    ResolveLinkThisProjectDialog,
     ResolveLinkedProjectsPickerDialog,
     ResolveProjectLinkDialog,
     ResolveRestoreSnapshotDialog,
 )
-from obol.plugins.resolve_bridge import ResolveBridgeClient
+from obol.plugins.integrations import DCCIntegrationManager
+from obol.plugins.resolve_bridge import ResolveBridgeClient, is_pending_open_stale
 from obol.plugins.resolve_installer import ResolveInstaller
-from obol.plugins.resolve_scripts import RESOLVE_UTILITY_SCRIPTS
+from obol.plugins.resolve_scripts import (
+    LEGACY_RESOLVE_UTILITY_SCRIPTS,
+    RESOLVE_UTILITY_SCRIPTS,
+    render_resolve_lib_lua,
+    render_resolve_publish_action_lua,
+)
+from obol.plugins.resolve_snapshot import (
+    ResolveOfflineError,
+    ResolveProjectMismatchError,
+    save_resolve_version,
+)
 
 
 class _MockClip:
@@ -300,6 +315,37 @@ class TestResolveIntegration(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_orphaned_bridge_heartbeat_is_offline(self) -> None:
+        self.bridge.state_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Newer bridge explicitly reports Resolve gone.
+        self.bridge.state_path.write_text(
+            json.dumps({"connected": True, "resolve_alive": False, "heartbeat": time.time()}), encoding="utf-8"
+        )
+        self.assertFalse(self.bridge.is_connected())
+
+        # Legacy loop orphaned in fuscript.exe: fresh heartbeat, empty version, no Resolve process.
+        legacy = {"connected": True, "heartbeat": time.time(), "product_name": "DaVinci Resolve", "version": ""}
+        self.bridge.state_path.write_text(json.dumps(legacy), encoding="utf-8")
+        with patch("obol.plugins.resolve_bridge.is_resolve_running", return_value=False):
+            self.assertFalse(self.bridge.is_connected())
+        self.assertTrue(self.bridge.stop_flag_path.is_file())
+
+        # Same legacy state while Resolve really is running stays connected.
+        self.bridge.stop_flag_path.unlink()
+        fresh = ResolveBridgeClient(self.hub, allow_studio_api=False)
+        with patch("obol.plugins.resolve_bridge.is_resolve_running", return_value=True):
+            self.assertTrue(fresh.is_connected())
+        self.assertFalse(fresh.stop_flag_path.exists())
+
+    def test_start_bridge_lua_takes_over_and_exits_without_resolve(self) -> None:
+        from obol.plugins.resolve_scripts import render_resolve_start_bridge_lua
+
+        lua = render_resolve_start_bridge_lua()
+        self.assertIn("bridge_owner.txt", lua)
+        self.assertIn("resolve_alive", lua)
+        self.assertNotIn("Obol Bridge is already running", lua)
 
     def test_resolve_profile_template_and_plugin(self) -> None:
         profiles = default_software_profiles()
@@ -641,7 +687,9 @@ class TestResolveIntegration(unittest.TestCase):
         self.assertIn("Resolve:", win.dcc_state_text["resolve"])
         self.assertIn("Resolve", win.dcc_export_btn.text())
         self.assertFalse(win.resolve_project_banner.isHidden())
-        self.assertEqual(win.working_vup_btn.text(), "Snapshot .drp")
+        self.assertEqual(win.working_vup_btn.text(), "Save Version")
+        self.assertEqual(win.resolve_save_btn.text(), "Save Version")
+        self.assertEqual(win.resolve_banner_saved_label.text(), "No saved versions yet")
         win.close()
 
     def test_resolve_project_link_lifecycle_and_guard(self) -> None:
@@ -782,7 +830,7 @@ class TestResolveIntegration(unittest.TestCase):
 
         d_link = ResolveProjectLinkDialog(None, self.hub, self.ws, studio_bridge, proj, "edit")
         d_link._on_use_active_project()
-        self.assertEqual(d_link.project_name_edit.text(), "MusicVideo_Resolve")
+        self.assertEqual(d_link.selected_option(), ResolveProjectLinkDialog.OPT_OPEN)
         d_link._on_save()
         self.assertEqual(load_component_snapshot(proj, "edit").resolve_link.project_name, "MusicVideo_Resolve")
         d_link.close()
@@ -813,6 +861,664 @@ class TestResolveIntegration(unittest.TestCase):
         self.assertEqual(pick_plan["action"], "open_project")
         self.assertEqual(pick_plan["params"]["project_name"], "MusicVideo_Resolve")
         d_pick.close()
+
+
+_REAL_SCRIPTS_INSTALLED = ResolveInstaller.scripts_installed
+_REAL_AUTOSTART_INSTALLED = ResolveInstaller.autostart_installed
+
+
+class _FakeLuaBridge:
+    """Python stand-in for the 'Obol - Start Bridge' Lua loop (file IPC), backed by the _MockResolveApp tree.
+
+    Mirrors the Lua contract: heartbeat in state.json, pending_open.json handled once (requests older than
+    PENDING_OPEN_MAX_AGE_S are dropped), outcome written to outbox/pending_open_result.json, inbox commands
+    answered in outbox/<id>.json.
+    """
+
+    def __init__(self, bridge: ResolveBridgeClient, mock_res: "_MockResolveApp", start_delay_s: float = 0.0) -> None:
+        self.bridge = bridge
+        self.mock_res = mock_res
+        self.start_delay_s = start_delay_s
+        self.executor = ResolveBridgeClient(bridge.hub, bridge_dir=bridge.bridge_dir, allow_studio_api=False)
+        self.stop_evt = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.handled_pending: list[dict[str, Any]] = []
+
+    def __enter__(self) -> "_FakeLuaBridge":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.stop_evt.set()
+        self.thread.join(timeout=2.0)
+        # Like the Lua loop on stop: mark the bridge offline
+        self.bridge.state_path.write_text(json.dumps({"connected": False, "heartbeat": time.time()}), encoding="utf-8")
+
+    def _write_state(self) -> None:
+        pm = self.mock_res.pm
+        proj = pm.GetCurrentProject()
+        self.bridge.state_path.write_text(
+            json.dumps({
+                "connected": True,
+                "heartbeat": time.time(),
+                "product_name": "DaVinci Resolve",
+                "version": "19.1",
+                "project_name": proj.GetName() if proj else "",
+                "database_name": pm.current_db["DbName"],
+                "folder_path": "" if pm.current_folder == "root" else pm.current_folder,
+                "timeline_name": "Edit_v001",
+            }),
+            encoding="utf-8",
+        )
+
+    def _exec(self, action: str, params: dict[str, Any]) -> dict[str, Any]:
+        return self.executor._exec_direct_studio(self.mock_res, action, params)
+
+    def _process_pending(self) -> None:
+        req = self.bridge.read_pending_open()
+        if req is None:
+            return
+        self.bridge.clear_pending_open()
+        if is_pending_open_stale(req):
+            return
+        self.handled_pending.append(req)
+        out: dict[str, Any] = {"request_id": req.get("request_id", ""), "project_name": req["project_name"]}
+        try:
+            res = self._exec("open_project", req)
+            out["status"] = "opened" if res.get("opened") else ("missing" if res.get("missing") else "error")
+            out["created"] = bool(res.get("created"))
+        except Exception as exc:
+            out.update(status="error", error=str(exc))
+        self.bridge.pending_open_result_path.write_text(json.dumps(out), encoding="utf-8")
+
+    def _run(self) -> None:
+        if self.stop_evt.wait(self.start_delay_s):
+            return
+        while not self.stop_evt.is_set():
+            self._write_state()
+            self._process_pending()
+            for f in sorted(self.bridge.inbox_dir.glob("*.json")):
+                req = json.loads(f.read_text(encoding="utf-8"))
+                f.unlink(missing_ok=True)
+                try:
+                    resp = {"id": req["id"], "ok": True, "result": self._exec(req["action"], req["params"])}
+                except Exception as exc:
+                    resp = {"id": req["id"], "ok": False, "error": str(exc)}
+                (self.bridge.outbox_dir / f"{req['id']}.json").write_text(json.dumps(resp), encoding="utf-8")
+            time.sleep(0.02)
+
+
+class TestResolveFreeWorkflow(unittest.TestCase):
+    """Resolve Free workflow (docs/resolve-workflow-plan.md): Open in Resolve, Link, Save Version, Restore."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.hub = ObolHub(hub_dir=self.root / "hub")
+        self.ws = ObolWorkspace(self.hub)
+        self.bridge = ResolveBridgeClient(self.hub, allow_studio_api=False)
+        self.proj = self.ws.init_project("ep_proj", self.root / "ep_proj")
+        self.ws.create_component(self.proj, "edit", task_template="resolve_video")
+        self.mock_res = _MockResolveApp()
+        self.studio = ResolveBridgeClient(self.hub, allow_studio_api=True, studio_resolve_obj=self.mock_res)
+        # Never touch a real Resolve install or process from tests
+        self._patches = [
+            patch("obol.plugins.resolve_bridge.is_resolve_running", return_value=False),
+            patch("obol.gui.window_dcc.is_resolve_running", return_value=False),
+            patch.object(ResolveInstaller, "scripts_installed", return_value=True),
+            patch.object(ResolveInstaller, "autostart_installed", return_value=False),
+        ]
+        for p in self._patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in self._patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    # -- helpers ------------------------------------------------------------------------------------------
+    def _events(self, event: str) -> list[Any]:
+        return [e for e in read_component_history(self.proj, "edit", limit=200) if e.event == event]
+
+    def _add_project(self, name: str) -> None:
+        self.mock_res.pm.projects[name] = _MockProject(name=name)
+
+    def _window(self) -> ObolMainWindow:
+        win = ObolMainWindow(hub=self.hub, initial_project="ep_proj", initial_component="edit")
+        win.resolve_bridge.launch_resolve_app = lambda *a, **k: Path("Resolve.exe")  # type: ignore[method-assign]
+        return win
+
+    def _drive_wait(self, win: ObolMainWindow, timeout_s: float = 6.0) -> None:
+        deadline = time.monotonic() + timeout_s
+        while getattr(win, "_resolve_wait", None) and time.monotonic() < deadline:
+            win._on_resolve_wait_tick()
+            self.app.processEvents()
+            time.sleep(0.05)
+
+    # -- Save Version service ---------------------------------------------------------------------------
+    def test_save_version_service_navigates_disk_aware_metadata_and_ledger(self) -> None:
+        self.ws.set_resolve_link(
+            self.proj,
+            "edit",
+            ResolveProjectLink(project_name="MusicVideo_Resolve", database_name="Local Database", folder_path="Obol"),
+        )
+        (self.proj / "edit" / "working" / "v005").mkdir(parents=True)  # stray folder from a crashed save
+        self.assertEqual(self.mock_res.pm.current_folder, "root")
+
+        bundle = save_resolve_version(self.ws, self.studio, self.proj, "edit", comment="first cut")
+        self.assertEqual(bundle.version, 6)
+        self.assertEqual(bundle.primary_file, "working/v006/edit_v006.drp")
+        self.assertTrue((self.proj / "edit" / bundle.primary_file).is_file())
+        # Navigated to the linked folder before ExportProject, and saved first
+        self.assertEqual(self.mock_res.pm.current_folder, "Obol")
+        self.assertEqual(self.mock_res.pm.saved_count, 1)
+        for key in ("resolve_project", "resolve_database", "resolve_folder", "resolve_timeline", "machine", "user"):
+            self.assertIn(key, bundle.custom)
+        self.assertEqual(bundle.custom["resolve_project"], "MusicVideo_Resolve")
+        self.assertEqual(bundle.custom["resolve_folder"], "Obol")
+        ingested = self._events("WORKING_INGESTED")
+        self.assertEqual(ingested[0].payload["custom"]["resolve_project"], "MusicVideo_Resolve")
+        self.assertIn("machine", ingested[0].payload["custom"])
+        # ingest_working_files shares the same disk-aware numbering
+        raw = self.root / "other.drp"
+        raw.write_bytes(b"DRP")
+        (self.proj / "edit" / "working" / "v009").mkdir()
+        self.assertEqual(self.ws.ingest_working_files(self.proj, "edit", [raw]).version, 10)
+
+    def test_save_version_auto_links_and_handles_mismatch(self) -> None:
+        bundle = save_resolve_version(self.ws, self.studio, self.proj, "edit")
+        link = load_component_snapshot(self.proj, "edit").resolve_link
+        assert link is not None
+        self.assertEqual(link.project_name, "MusicVideo_Resolve")
+        self.assertEqual(bundle.version, 1)
+
+        self._add_project("EP01_edit")
+        self.ws.set_resolve_link(self.proj, "edit", ResolveProjectLink(project_name="EP01_edit"))
+        with self.assertRaises(ResolveProjectMismatchError):
+            save_resolve_version(self.ws, self.studio, self.proj, "edit")
+        cur = save_resolve_version(self.ws, self.studio, self.proj, "edit", on_mismatch="current")
+        self.assertEqual(cur.custom["resolve_project"], "MusicVideo_Resolve")
+        sw = save_resolve_version(self.ws, self.studio, self.proj, "edit", on_mismatch="switch")
+        self.assertEqual(sw.custom["resolve_project"], "EP01_edit")
+        self.assertEqual(self.mock_res.pm.GetCurrentProject().GetName(), "EP01_edit")
+        with self.assertRaises(ResolveOfflineError):
+            save_resolve_version(self.ws, self.bridge, self.proj, "edit")
+
+    def test_register_version_cli_round_trip_and_save_version_alias(self) -> None:
+        drp = self.root / "exported_in_resolve.drp"
+        drp.write_bytes(b"DRPDATA")
+        ctx_file = self.root / "ctx.json"
+        ctx_file.write_text(
+            json.dumps({
+                "project_name": "EP01_edit",
+                "database_name": "Local Database",
+                "database_type": "Disk",
+                "folder_path": "Obol/ep",
+                "timeline_name": "Main",
+                "media_pool_clips": [],
+            }),
+            encoding="utf-8",
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = run_cli(
+                [
+                    "resolve", "register-version", "--drp", str(drp), "--context-file", str(ctx_file),
+                    "-p", "ep_proj", "-t", "edit", "-m", "from Lua", "--json",
+                ],
+                hub=self.hub,
+            )
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue().strip().splitlines()[-1])
+        self.assertEqual(out["version"], 1)
+        self.assertEqual(out["custom"]["resolve_timeline"], "Main")
+        self.assertFalse(drp.exists())  # moved into working/v001
+        snap = load_component_snapshot(self.proj, "edit")
+        self.assertEqual(snap.working_versions[0].comment, "from Lua")
+        self.assertEqual(snap.working_versions[0].custom["resolve_folder"], "Obol/ep")
+        assert snap.resolve_link is not None
+        self.assertEqual((snap.resolve_link.project_name, snap.resolve_link.folder_path), ("EP01_edit", "Obol/ep"))
+        self.assertEqual(
+            self.bridge.get_project_binding("EP01_edit", "Local Database", "Obol/ep"),
+            {"project_name": "ep_proj", "component_path": "edit"},
+        )
+        # The preferred alias and the old name both exist; offline they fail cleanly
+        for cmd in ("save-version", "snapshot"):
+            with self.assertRaises(SystemExit):
+                run_cli(["resolve", cmd, "-p", "ep_proj", "-t", "edit", "--no-studio-api"], hub=self.hub)
+
+    # -- Open in Resolve ----------------------------------------------------------------------------------
+    def test_open_waits_for_bridge_then_lands_in_project(self) -> None:
+        self._add_project("EP01_edit")
+        self.ws.set_resolve_link(self.proj, "edit", ResolveProjectLink(project_name="EP01_edit"))
+        win = self._window()
+        try:
+            win._action_open_resolve_project()
+            self.assertIsNotNone(win._resolve_wait)
+            pending = self.bridge.read_pending_open()
+            assert pending is not None
+            self.assertIn("created_at", pending)
+            self.assertTrue(pending["request_id"])
+            self.assertEqual(win.resolve_banner_status_pill.text(), "Waiting…")
+            self.assertIn("Obol - Start Bridge", win.resolve_banner_sub.text())
+            self.assertFalse(win.resolve_cancel_wait_btn.isHidden())
+
+            with _FakeLuaBridge(self.bridge, self.mock_res, start_delay_s=0.3) as fake:
+                self._drive_wait(win)
+                self.assertEqual(len(fake.handled_pending), 1)
+            self.assertIsNone(win._resolve_wait)
+            self.assertEqual(self.mock_res.pm.GetCurrentProject().GetName(), "EP01_edit")
+            self.assertIn("EP01_edit open in Resolve", win.status_feedback_label.text())
+            self.assertTrue(win.resolve_cancel_wait_btn.isHidden())
+        finally:
+            win.close()
+
+    def test_open_missing_project_offers_import_latest_as_default(self) -> None:
+        self.ws.set_resolve_link(self.proj, "edit", ResolveProjectLink(project_name="Gone_Proj"))
+        raw = self.root / "saved.drp"
+        raw.write_bytes(b"DRP")
+        self.ws.ingest_working_files(self.proj, "edit", [raw])
+        win = self._window()
+        try:
+            latest, _lbl = win._resolve_latest_drp()
+            assert latest is not None
+            box, buttons = win._build_resolve_missing_box(win.active_snapshot.resolve_link, latest)
+            self.assertIs(box.defaultButton(), buttons["import"])
+            self.assertIn("Import latest saved version (v001", buttons["import"].text())
+            box.deleteLater()
+
+            choices: list[str] = []
+
+            def _choose(_link: Any, _drp: Any) -> str:
+                choices.append("asked")
+                return "import"
+
+            win._ask_resolve_missing_choice = _choose  # type: ignore[method-assign]
+            win._action_open_resolve_project()
+            with _FakeLuaBridge(self.bridge, self.mock_res) as _fake:
+                self._drive_wait(win)
+                self.assertEqual(choices, ["asked"])  # the post-launch path reached the shared chooser
+                self.assertEqual(self.mock_res.pm.imported_drps[-1][1], "Gone_Proj")
+            self.assertEqual(self.mock_res.pm.GetCurrentProject().GetName(), "Gone_Proj")
+        finally:
+            win.close()
+
+    def test_stale_pending_open_is_ignored_and_cancel_clears_it(self) -> None:
+        self._add_project("EP01_edit")
+        self.bridge.write_pending_open({"project_name": "EP01_edit", "created_at": time.time() - 700})
+        self.assertIsNone(self.bridge.read_pending_open(max_age_s=600))
+        with _FakeLuaBridge(self.bridge, self.mock_res) as fake:
+            time.sleep(0.3)
+            self.assertEqual(fake.handled_pending, [])
+        self.assertEqual(self.mock_res.pm.GetCurrentProject().GetName(), "MusicVideo_Resolve")
+        self.assertIsNone(self.bridge.read_pending_open_result())
+        lib = render_resolve_lib_lua()
+        self.assertIn("PENDING_OPEN_MAX_AGE_S = 600", lib)
+        self.assertIn("pending_open_result.json", lib)
+
+        # Cancel / timeout deletes the staged request
+        self.ws.set_resolve_link(self.proj, "edit", ResolveProjectLink(project_name="EP01_edit"))
+        win = self._window()
+        try:
+            win._action_open_resolve_project()
+            self.assertIsNotNone(self.bridge.read_pending_open())
+            win._cancel_resolve_wait()
+            self.assertIsNone(self.bridge.read_pending_open())
+            self.assertIsNone(win._resolve_wait)
+            win._action_open_resolve_project()
+            win._resolve_wait["started"] -= win._RESOLVE_WAIT_TIMEOUT_S + 1
+            win._on_resolve_wait_tick()
+            self.assertIsNone(self.bridge.read_pending_open())
+            self.assertIn("Gave up waiting", win.status_feedback_label.text())
+        finally:
+            win.close()
+
+    def test_resolve_already_running_is_not_relaunched(self) -> None:
+        with patch("obol.plugins.resolve_bridge.is_resolve_running", return_value=True), patch(
+            "obol.plugins.resolve_bridge.subprocess.Popen", side_effect=AssertionError("must not relaunch")
+        ):
+            self.assertIsNone(self.bridge.launch_resolve_app())
+            res = self.bridge.open_or_stage_project("EP01_edit", launch_if_offline=True)
+        self.assertEqual(res["mode"], "staged_pending")
+        self.assertTrue(res["already_running"])
+        self.assertEqual(res["launched_executable"], "")
+        self.assertIsNotNone(self.bridge.read_pending_open())
+
+    def test_first_run_offers_script_install(self) -> None:
+        self.ws.set_resolve_link(self.proj, "edit", ResolveProjectLink(project_name="EP01_edit"))
+        win = self._window()
+        try:
+            with patch.object(ResolveInstaller, "scripts_installed", return_value=False), patch.object(
+                QMessageBox, "exec", return_value=0
+            ), patch.object(QMessageBox, "clickedButton", return_value=None):
+                win._action_open_resolve_project()  # user cancels the install prompt
+            self.assertIsNone(win._resolve_wait)
+            self.assertIsNone(self.bridge.read_pending_open())
+        finally:
+            win.close()
+
+    # -- Link dialog ------------------------------------------------------------------------------------
+    def test_link_dialog_default_follows_bridge_state(self) -> None:
+        offline = ResolveProjectLinkDialog(None, self.hub, self.ws, self.bridge, self.proj, "edit")
+        self.assertEqual(offline.default_option, ResolveProjectLinkDialog.OPT_CREATE)
+        self.assertFalse(offline.radios[offline.OPT_OPEN].isEnabled())
+        self.assertFalse(offline.radios[offline.OPT_LIBRARY].isEnabled())
+        self.assertFalse(offline.offline_row.isHidden())
+        self.assertEqual(offline.folder_edit.text(), f"Obol/{self.ws.load_project_config(self.proj).code}")
+        offline.close()
+
+        online = ResolveProjectLinkDialog(None, self.hub, self.ws, self.studio, self.proj, "edit")
+        self.assertEqual(online.default_option, ResolveProjectLinkDialog.OPT_OPEN)
+        self.assertIn("MusicVideo_Resolve", online.radios[online.OPT_OPEN].text())
+        online.close()
+
+        # The open project is already linked to another component -> "Create new" is the default
+        self.ws.create_component(self.proj, "trailer", task_template="resolve_video")
+        self.ws.set_resolve_link(self.proj, "trailer", ResolveProjectLink(project_name="MusicVideo_Resolve"))
+        taken = ResolveProjectLinkDialog(None, self.hub, self.ws, self.studio, self.proj, "edit")
+        self.assertEqual(taken.default_option, ResolveProjectLinkDialog.OPT_CREATE)
+        taken.close()
+
+    def test_link_dialog_offline_create_stages_create_if_missing(self) -> None:
+        win = self._window()
+        try:
+            dlg = ResolveProjectLinkDialog(win, self.hub, self.ws, self.bridge, self.proj, "edit")
+            default_name = self.ws.default_resolve_project_name(self.proj, "edit")
+            dlg._on_save()
+            assert dlg.saved_link is not None
+            self.assertEqual(dlg.saved_link.project_name, default_name)
+            code_folder = f"Obol/{self.ws.load_project_config(self.proj).code}"
+            self.assertEqual(dlg.saved_link.folder_path, code_folder)
+            self.assertTrue(dlg.open_plan["create_if_missing"])
+            win._apply_resolve_link_dialog_result(dlg)
+            pending = self.bridge.read_pending_open()
+            assert pending is not None
+            self.assertTrue(pending["create_if_missing"])
+            self.assertEqual(pending["folder_path"], code_folder)
+            self.assertIsNotNone(win._resolve_wait)
+            with _FakeLuaBridge(self.bridge, self.mock_res):
+                self._drive_wait(win)
+            self.assertEqual(self.mock_res.pm.GetCurrentProject().GetName(), default_name)
+            self.assertIn("Obol", self.mock_res.pm.folders)
+        finally:
+            win.close()
+
+    def test_link_dialog_options_and_name_collision(self) -> None:
+        # Open project
+        d_open = ResolveProjectLinkDialog(None, self.hub, self.ws, self.studio, self.proj, "edit")
+        d_open._on_save()
+        self.assertEqual(d_open.saved_link.project_name, "MusicVideo_Resolve")
+        self.assertFalse(d_open.open_plan["create_if_missing"])
+
+        # Create new with a name that already exists -> offer link-existing
+        self._add_project("Taken_Name")
+        d_col = ResolveProjectLinkDialog(None, self.hub, self.ws, self.studio, self.proj, "edit")
+        d_col.radios[d_col.OPT_CREATE].setChecked(True)
+        d_col.project_name_edit.setText("Taken_Name")
+        d_col.folder_edit.setText("")
+        asked: list[str] = []
+        d_col._confirm_link_existing = lambda name: asked.append(name) or False  # type: ignore[method-assign]
+        d_col._on_save()
+        self.assertEqual(asked, ["Taken_Name"])
+        self.assertIsNone(d_col.saved_link)  # declined -> nothing linked
+        d_col._confirm_link_existing = lambda name: True  # type: ignore[method-assign]
+        d_col._on_save()
+        self.assertEqual(d_col.saved_link.project_name, "Taken_Name")
+        self.assertFalse(d_col.open_plan["create_if_missing"])
+
+        # Pick from library
+        d_lib = ResolveProjectLinkDialog(None, self.hub, self.ws, self.studio, self.proj, "edit")
+        d_lib.folder_edit.setText("")
+        d_lib._refresh_resolve_library()
+        names = [d_lib.library_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(d_lib.library_list.count())]
+        self.assertIn("Taken_Name", names)
+        d_lib.radios[d_lib.OPT_LIBRARY].setChecked(True)
+        d_lib.library_list.setCurrentRow(names.index("Taken_Name"))
+        d_lib._on_save()
+        self.assertEqual(d_lib.saved_link.project_name, "Taken_Name")
+        self.assertEqual(d_lib.saved_link.database_name, "Local Database")
+
+        # Import a .drp: stored as the next working version and staged as the seed of a new project
+        src = self.root / "client_cut.drp"
+        src.write_bytes(b"DRPCLIENT")
+        d_drp = ResolveProjectLinkDialog(None, self.hub, self.ws, self.bridge, self.proj, "edit")
+        d_drp.radios[d_drp.OPT_DRP].setChecked(True)
+        d_drp.drp_edit.setText(str(src))
+        d_drp.project_name_edit.setText("Client_Cut")
+        d_drp._on_save()
+        self.assertTrue(src.is_file())  # copied, not moved
+        self.assertEqual(d_drp.imported_bundle.version, 1)
+        self.assertTrue(str(d_drp.open_plan["seed_drp"]).endswith("edit_v001.drp"))
+        self.assertTrue(d_drp.open_plan["create_if_missing"])
+        self.assertEqual(load_component_snapshot(self.proj, "edit").resolve_link.project_name, "Client_Cut")
+
+        # Each option's open plan drives the right bridge call (live)
+        win = self._window()
+        try:
+            win.resolve_bridge = self.studio
+            win._apply_resolve_link_dialog_result(d_drp)
+            self.assertEqual(self.mock_res.pm.imported_drps[-1][1], "Client_Cut")
+            self.assertEqual(self.mock_res.pm.GetCurrentProject().GetName(), "Client_Cut")
+        finally:
+            win.close()
+
+    # -- bindings, unlink, change link -------------------------------------------------------------------
+    def test_bindings_composite_key_and_legacy_keys(self) -> None:
+        self.bridge.set_project_binding("EP01_edit", "ep_proj", "edit", database_name="Local Database", folder_path="Obol/ep")
+        raw = json.loads(self.bridge.bindings_path.read_text(encoding="utf-8"))
+        self.assertIn("Local Database|Obol/ep|EP01_edit", raw)
+        self.assertEqual(
+            self.bridge.get_project_binding("EP01_edit", "Local Database", "Obol/ep"),
+            {"project_name": "ep_proj", "component_path": "edit"},
+        )
+        self.assertIsNotNone(self.bridge.get_project_binding("EP01_edit"))  # caller doesn't know db/folder
+        self.assertIsNone(self.bridge.get_project_binding("EP01_edit", "Local Database", "Elsewhere"))
+        # Same name in another folder doesn't collide
+        self.bridge.set_project_binding("EP01_edit", "ep_proj", "trailer", database_name="Local Database", folder_path="Obol/tr")
+        self.assertEqual(
+            self.bridge.get_project_binding("EP01_edit", "Local Database", "Obol/tr")["component_path"], "trailer"
+        )
+        # Old name-only keys still resolve, and get migrated on the next write
+        raw = json.loads(self.bridge.bindings_path.read_text(encoding="utf-8"))
+        raw["Legacy_Proj"] = {"project_name": "ep_proj", "component_path": "edit"}
+        self.bridge.bindings_path.write_text(json.dumps(raw), encoding="utf-8")
+        self.assertEqual(
+            self.bridge.get_project_binding("Legacy_Proj", "Local Database", "Any/Folder"),
+            {"project_name": "ep_proj", "component_path": "edit"},
+        )
+        self.bridge.set_project_binding("Legacy_Proj", "ep_proj", "edit", database_name="Local Database", folder_path="X")
+        raw = json.loads(self.bridge.bindings_path.read_text(encoding="utf-8"))
+        self.assertNotIn("Legacy_Proj", raw)
+        self.assertIn("Local Database|X|Legacy_Proj", raw)
+        self.assertIn("function M.find_binding(ctx)", render_resolve_lib_lua())
+
+    def test_unlink_and_change_link(self) -> None:
+        link = ResolveProjectLink(project_name="MusicVideo_Resolve", database_name="Local Database", folder_path="Obol")
+        self.ws.set_resolve_link(self.proj, "edit", link)
+        raw = self.root / "keep.drp"
+        raw.write_bytes(b"DRP")
+        wb = self.ws.ingest_working_files(self.proj, "edit", [raw])
+        drp_abs = self.proj / "edit" / wb.primary_file
+        win = self._window()
+        try:
+            before = len(self._events("RESOLVE_LINK_UPDATED"))
+            self.assertTrue(win._action_unlink_resolve_project(confirm=False))
+            self.assertIsNone(load_component_snapshot(self.proj, "edit").resolve_link)
+            evts = self._events("RESOLVE_LINK_UPDATED")
+            self.assertEqual(len(evts), before + 1)
+            self.assertEqual(evts[0].payload["project_name"], "")
+            self.assertIsNone(self.bridge.get_project_binding("MusicVideo_Resolve", "Local Database", "Obol"))
+            self.assertTrue(drp_abs.is_file())
+            self.assertIn("MusicVideo_Resolve", self.mock_res.pm.projects)
+
+            # Change link…: unlink + new link (both events kept); cancelling restores the old link
+            self.ws.set_resolve_link(self.proj, "edit", link)
+            win._refresh_component_triad()
+            n0 = len(self._events("RESOLVE_LINK_UPDATED"))
+
+            def _relink() -> bool:
+                self.ws.set_resolve_link(self.proj, "edit", ResolveProjectLink(project_name="New_Proj"))
+                return True
+
+            win._action_link_resolve_project = _relink  # type: ignore[method-assign]
+            self.assertTrue(win._action_change_resolve_link())
+            self.assertEqual(len(self._events("RESOLVE_LINK_UPDATED")), n0 + 2)
+            self.assertEqual(load_component_snapshot(self.proj, "edit").resolve_link.project_name, "New_Proj")
+
+            win._refresh_component_triad()
+            win._action_link_resolve_project = lambda: False  # type: ignore[method-assign]
+            self.assertFalse(win._action_change_resolve_link())
+            self.assertEqual(load_component_snapshot(self.proj, "edit").resolve_link.project_name, "New_Proj")
+        finally:
+            win.close()
+
+    def test_link_this_project_dialog_in_resolve(self) -> None:
+        self.ws.create_component(self.proj, "notes")  # non-Resolve component sorts after Resolve ones
+        ctx = {"project_name": "My Cut", "database_name": "Local Database", "folder_path": "Obol"}
+        res_file = self.root / "link_res.json"
+        dlg = ResolveLinkThisProjectDialog(None, self.hub, self.ws, self.bridge, context_data=ctx, result_file=res_file)
+        self.assertTrue(dlg.current_box.isHidden())
+        self.assertEqual(dlg.tree.topLevelItem(0).text(2), "resolve")
+        dlg._on_link()
+        out = json.loads(res_file.read_text(encoding="utf-8"))
+        self.assertEqual(out["linked"]["component_path"], "edit")
+        link = load_component_snapshot(self.proj, "edit").resolve_link
+        self.assertEqual((link.project_name, link.folder_path), ("My Cut", "Obol"))
+
+        again = ResolveLinkThisProjectDialog(None, self.hub, self.ws, self.bridge, context_data=ctx, result_file=res_file)
+        self.assertFalse(again.current_box.isHidden())
+        again._on_unlink(confirm=False)
+        self.assertIsNone(load_component_snapshot(self.proj, "edit").resolve_link)
+        self.assertIsNone(self.bridge.get_project_binding("My Cut", "Local Database", "Obol"))
+        self.assertTrue(json.loads(res_file.read_text(encoding="utf-8"))["unlinked"])
+
+    # -- Restore ---------------------------------------------------------------------------------------------
+    def test_restore_copy_vs_roll_back(self) -> None:
+        self.ws.set_resolve_link(self.proj, "edit", ResolveProjectLink(project_name="MusicVideo_Resolve"))
+        v1 = save_resolve_version(self.ws, self.studio, self.proj, "edit")
+        save_resolve_version(self.ws, self.studio, self.proj, "edit")
+        drp_v1 = (self.proj / "edit" / v1.primary_file).resolve()
+
+        d_copy = ResolveRestoreSnapshotDialog(None, self.ws, self.studio, self.proj, "edit", 1, drp_v1)
+        self.assertTrue(d_copy.copy_radio.isChecked())
+        d_copy._on_import()
+        self.assertEqual(d_copy.restored_project_name, "MusicVideo_Resolve_v001")
+        snap = load_component_snapshot(self.proj, "edit")
+        self.assertEqual(snap.resolve_link.project_name, "MusicVideo_Resolve")
+        self.assertEqual(len(snap.working_versions), 2)
+
+        d_rb = ResolveRestoreSnapshotDialog(None, self.ws, self.studio, self.proj, "edit", 1, drp_v1)
+        d_rb.rollback_radio.setChecked(True)
+        self.assertEqual(d_rb.target_name_edit.text(), "MusicVideo_Resolve_rollback_v001")
+        d_rb._on_import()
+        snap = load_component_snapshot(self.proj, "edit")
+        self.assertEqual(snap.resolve_link.project_name, "MusicVideo_Resolve_rollback_v001")
+        self.assertEqual(snap.working_versions[-1].version, 3)
+        self.assertEqual(snap.working_versions[-1].comment, "Rolled back from v001")
+        self.assertEqual(d_rb.new_version_label, "v003")
+        self.assertIn("MusicVideo_Resolve", self.mock_res.pm.projects)  # old project untouched
+
+        # CLI roll back over file IPC (fake Obol Bridge) picks a non-colliding name
+        with _FakeLuaBridge(self.bridge, self.mock_res):
+            time.sleep(0.1)
+            rc = run_cli(
+                ["resolve", "restore", "-p", "ep_proj", "-t", "edit", "--version", "1", "--rollback", "--no-studio-api", "--json"],
+                hub=self.hub,
+            )
+        self.assertEqual(rc, 0)
+        snap = load_component_snapshot(self.proj, "edit")
+        self.assertEqual(snap.resolve_link.project_name, "MusicVideo_Resolve_rollback_v001_2")
+        self.assertEqual(snap.working_versions[-1].version, 4)
+
+    # -- Publish / installer / GUI Save Version --------------------------------------------------------
+    def test_publish_save_version_first_default(self) -> None:
+        res_file = self.root / "pub.json"
+        ctx = {"project_name": "MusicVideo_Resolve", "render_presets": [], "quick_export_presets": []}
+        d_pub = ResolveExportPublishDialog(
+            None, self.hub, self.ws, self.bridge, context_data=ctx, result_file=res_file,
+            default_project="ep_proj", default_component="edit",
+        )
+        self.assertTrue(d_pub.drp_snapshot_chk.isChecked())
+        d_pub._on_execute()
+        plan = json.loads(res_file.read_text(encoding="utf-8"))
+        self.assertEqual(plan["drp_snapshot"]["component_path"], "edit")
+        self.assertIn("source_working_version", plan["sync_args"])
+        d_pub.close()
+        self.assertIn("register-version", render_resolve_publish_action_lua())
+        self.assertNotIn('"work", "ingest"', render_resolve_publish_action_lua())
+
+        d_live = ResolveExportPublishDialog(
+            None, self.hub, self.ws, self.studio, default_project="ep_proj", default_component="edit",
+        )
+        self.assertTrue(d_live.drp_snapshot_chk.isChecked())
+        with patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok):
+            d_live._on_execute()
+        assert d_live.saved_version_bundle is not None and d_live.published_bundle is not None
+        self.assertEqual(d_live.published_bundle.source_working_version, d_live.saved_version_bundle.version)
+        d_live.close()
+
+    def test_installer_renames_scripts_and_experimental_autostart(self) -> None:
+        scripts_dir = self.root / "ResolveScripts"
+        util = scripts_dir / "Utility"
+        util.mkdir(parents=True)
+        for old in LEGACY_RESOLVE_UTILITY_SCRIPTS:
+            (util / old).write_text("-- old obol script\n", encoding="utf-8")
+        inst = ResolveInstaller(self.hub)
+        with patch.object(ResolveInstaller, "scripts_installed", _REAL_SCRIPTS_INSTALLED), patch.object(
+            ResolveInstaller, "autostart_installed", _REAL_AUTOSTART_INSTALLED
+        ):
+            self.assertFalse(inst.scripts_installed(scripts_dir))
+            st = inst.install(scripts_dir=scripts_dir, allow_studio_api=False)
+            self.assertTrue(inst.scripts_installed(scripts_dir))
+            for old in LEGACY_RESOLVE_UTILITY_SCRIPTS:
+                self.assertFalse((util / old).exists(), old)
+            self.assertIn("Obol - Start Bridge.lua", st["scripts_installed"])
+            self.assertIn("Obol - Link This Project.lua", st["scripts_installed"])
+            self.assertIn("Obol - Save Version.lua", st["scripts_installed"])
+            self.assertFalse(st["autostart_installed"])  # experimental: off by default
+
+            st_on = inst.install(scripts_dir=scripts_dir, allow_studio_api=False, auto_start_bridge=True)
+            self.assertTrue(st_on["autostart_installed"])
+            lib = (scripts_dir / "Obol_AutoStart.scriptlib").read_text(encoding="utf-8")
+            self.assertIn("BEGIN OBOL BRIDGE AUTOSTART", lib)
+            self.assertIn("Obol - Start Bridge.lua", lib)
+            self.assertIn("autostart_marker.json", lib)
+            # None keeps the current state (e.g. "Install all detected")
+            self.assertTrue(inst.install(scripts_dir=scripts_dir, allow_studio_api=False)["autostart_installed"])
+            rep = DCCIntegrationManager(self.hub, allow_resolve_studio_api=False).get_report("resolve", target_dir=scripts_dir)
+            row = next(c for c in rep.checks if c.label.startswith("Auto-Start Bridge"))
+            self.assertEqual(row.state, "warn")  # installed but never ran
+            self.assertTrue(inst.install(scripts_dir=scripts_dir, allow_studio_api=False, auto_start_bridge=False)["autostart_installed"] is False)
+            inst.install(scripts_dir=scripts_dir, allow_studio_api=False, auto_start_bridge=True)
+            inst.uninstall(scripts_dir=scripts_dir, allow_studio_api=False)
+            self.assertFalse((scripts_dir / "Obol_AutoStart.scriptlib").exists())
+
+    def test_gui_save_version_mismatch_and_last_saved_banner(self) -> None:
+        self._add_project("EP01_edit")
+        self.ws.set_resolve_link(self.proj, "edit", ResolveProjectLink(project_name="EP01_edit"))
+        win = self._window()
+        try:
+            win.resolve_bridge = self.studio
+            win._ask_resolve_mismatch = lambda linked, open_: "switch"  # type: ignore[method-assign]
+            win._action_resolve_save_version()
+            snap = load_component_snapshot(self.proj, "edit")
+            self.assertEqual(snap.working_versions[-1].custom["resolve_project"], "EP01_edit")
+            self.assertEqual(self.mock_res.pm.GetCurrentProject().GetName(), "EP01_edit")
+            win._force_resolve_banner_refresh()
+            self.assertTrue(win.resolve_banner_saved_label.text().startswith("Last saved: v001"))
+            # Amber once the last save is older than the reminder threshold while the project is open
+            self.hub.config.resolve_save_reminder_minutes = 1
+            with patch.object(type(win), "_resolve_age_text", staticmethod(lambda _iso: ("2h ago", 120.0))):
+                win._refresh_resolve_project_banner(state=self.studio.get_state())
+            self.assertIn("2h ago", win.resolve_banner_saved_label.text())
+            self.assertIn("#fbbf24", win.resolve_banner_saved_label.styleSheet())
+            self.assertEqual(self.hub.config.to_dict()["resolve_save_reminder_minutes"], 1)
+        finally:
+            win.close()
 
 
 if __name__ == "__main__":

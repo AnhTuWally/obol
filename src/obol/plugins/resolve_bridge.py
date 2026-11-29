@@ -136,6 +136,39 @@ def _try_connect_studio_api() -> Any:
         return None
 
 
+PENDING_OPEN_MAX_AGE_S = 600.0  # a staged open older than 10 minutes is ignored (by Lua too)
+
+
+def is_pending_open_stale(payload: dict[str, Any], max_age_s: float = PENDING_OPEN_MAX_AGE_S) -> bool:
+    """True when a pending_open.json payload is too old to act on (or carries no timestamp at all)."""
+    try:
+        created = float(payload.get("created_at") or payload.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        created = 0.0
+    return created <= 0 or (time.time() - created) > max_age_s
+
+
+def is_resolve_running() -> bool:
+    """Best-effort check whether a DaVinci Resolve process is running (tasklist on Windows, pgrep elsewhere)."""
+    try:
+        if sys.platform == "win32":
+            out = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq Resolve.exe", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            return "resolve.exe" in out.lower()
+        names = ("Resolve", "resolve")
+        for name in names:
+            if subprocess.run(["pgrep", "-x", name], capture_output=True, timeout=5).returncode == 0:
+                return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return False
+
+
 def _norm_path_key(path_str: str) -> str:
     s = path_str.replace("\\", "/")
     return s.lower() if sys.platform == "win32" else s
@@ -180,6 +213,8 @@ class ResolveBridgeClient:
         self.state_path = self.bridge_dir / "state.json"
         self.bindings_path = self.bridge_dir / "project_bindings.json"
         self.pending_open_path = self.bridge_dir / "pending_open.json"
+        self.pending_open_result_path = self.outbox_dir / "pending_open_result.json"
+        self.autostart_marker_path = self.bridge_dir / "autostart_marker.json"
         self.stop_flag_path = self.bridge_dir / "stop.flag"
         self.allow_studio_api = allow_studio_api
         self._studio_resolve_override = studio_resolve_obj
@@ -195,59 +230,155 @@ class ResolveBridgeClient:
             return None
         return _try_connect_studio_api()
 
-    def list_project_bindings(self) -> dict[str, dict[str, str]]:
+    # project_bindings.json maps "<database>|<folder>|<resolve project>" -> Obol component, so two Resolve
+    # projects with the same name in different folders/databases never collide. Old name-only keys are
+    # still read (and migrated on the next write). The Lua reader (`obol.find_binding`) uses the same rules.
+
+    @staticmethod
+    def binding_key(resolve_project_name: str, database_name: str = "", folder_path: str = "") -> str:
+        folder = (folder_path or "").replace("\\", "/").strip("/")
+        return f"{(database_name or '').strip()}|{folder}|{(resolve_project_name or '').strip()}"
+
+    @staticmethod
+    def _split_binding_key(key: str, entry: dict[str, Any]) -> tuple[str, str, str]:
+        """Returns (resolve project, database, folder) for a stored entry (composite or legacy key)."""
+        if entry.get("resolve_project"):
+            return (
+                str(entry.get("resolve_project", "")),
+                str(entry.get("database_name", "")),
+                str(entry.get("folder_path", "")).replace("\\", "/").strip("/"),
+            )
+        parts = key.split("|")
+        if len(parts) == 3:
+            return parts[2], parts[0], parts[1]
+        return key, "", ""
+
+    def _read_bindings_raw(self) -> dict[str, Any]:
         if not self.bindings_path.is_file():
             return {}
         try:
             data = json.loads(self.bindings_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return {}
-        if not isinstance(data, dict):
-            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write_bindings_raw(self, data: dict[str, Any]) -> None:
+        tmp = self.bindings_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.bindings_path)
+
+    def list_project_bindings(self) -> dict[str, dict[str, str]]:
         out: dict[str, dict[str, str]] = {}
-        for rproj, entry in sorted(data.items()):
+        for key, entry in sorted(self._read_bindings_raw().items()):
             if isinstance(entry, dict) and entry.get("project_name") and entry.get("component_path"):
-                out[str(rproj)] = {
+                rname, db, folder = self._split_binding_key(str(key), entry)
+                out[str(key)] = {
                     "project_name": str(entry["project_name"]),
                     "component_path": str(entry["component_path"]),
+                    "resolve_project": rname,
+                    "database_name": db,
+                    "folder_path": folder,
                 }
         return out
 
-    def remove_project_binding(self, resolve_project_name: str) -> bool:
+    def _match_binding_keys(self, resolve_project_name: str, database_name: str = "", folder_path: str = "") -> list[str]:
+        """Keys of entries for this Resolve project, best match first.
+
+        Exact db/folder match wins; an entry with an empty db/folder (or a legacy name-only key) matches any.
+        An entry recorded for a *different* db or folder never matches when the caller knows its own.
+        """
+        name = (resolve_project_name or "").strip()
+        if not name:
+            return []
+        want_db = (database_name or "").strip()
+        want_folder = (folder_path or "").replace("\\", "/").strip("/")
+        scored: list[tuple[int, str]] = []
+        for key, info in self.list_project_bindings().items():
+            if info["resolve_project"] != name:
+                continue
+            score = 0
+            for have, want in ((info["database_name"], want_db), (info["folder_path"], want_folder)):
+                if have and want:
+                    if have != want:
+                        score = -1
+                        break
+                    score += 2
+                elif not have:
+                    score += 1
+            if score >= 0:
+                scored.append((score, key))
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        return [k for _, k in scored]
+
+    def remove_project_binding(
+        self,
+        resolve_project_name: str,
+        *,
+        database_name: str = "",
+        folder_path: str = "",
+        only_if_component: Optional[tuple[str, str]] = None,
+    ) -> bool:
+        """Removes the binding(s) for a Resolve project. Also accepts a full binding key as the name."""
         if not resolve_project_name or not self.bindings_path.is_file():
             return False
-        data = self.list_project_bindings()
-        if resolve_project_name not in data:
-            return False
-        data.pop(resolve_project_name, None)
-        tmp = self.bindings_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.bindings_path)
-        return True
+        data = self._read_bindings_raw()
+        if resolve_project_name in data and (database_name or folder_path) == "":
+            keys = [resolve_project_name]
+        else:
+            keys = self._match_binding_keys(resolve_project_name, database_name, folder_path)
+        removed = False
+        for key in keys:
+            entry = data.get(key)
+            if not isinstance(entry, dict):
+                continue
+            if only_if_component is not None and (
+                entry.get("project_name"),
+                entry.get("component_path"),
+            ) != tuple(only_if_component):
+                continue
+            data.pop(key, None)
+            removed = True
+        if removed:
+            self._write_bindings_raw(data)
+        return removed
 
-    def get_project_binding(self, resolve_project_name: str) -> Optional[dict[str, str]]:
+    def get_project_binding(
+        self,
+        resolve_project_name: str,
+        database_name: str = "",
+        folder_path: str = "",
+    ) -> Optional[dict[str, str]]:
         if not resolve_project_name:
             return None
-        return self.list_project_bindings().get(resolve_project_name)
+        keys = self._match_binding_keys(resolve_project_name, database_name, folder_path)
+        if not keys:
+            return None
+        info = self.list_project_bindings()[keys[0]]
+        return {"project_name": info["project_name"], "component_path": info["component_path"]}
 
-    def set_project_binding(self, resolve_project_name: str, project_name: str, component_path: str) -> None:
+    def set_project_binding(
+        self,
+        resolve_project_name: str,
+        project_name: str,
+        component_path: str,
+        *,
+        database_name: str = "",
+        folder_path: str = "",
+    ) -> None:
         if not resolve_project_name or not project_name or not component_path:
             return
-        data: dict[str, Any] = {}
-        if self.bindings_path.is_file():
-            try:
-                loaded = json.loads(self.bindings_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    data = loaded
-            except (OSError, json.JSONDecodeError):
-                data = {}
-        data[resolve_project_name] = {
+        data = self._read_bindings_raw()
+        name = resolve_project_name.strip()
+        data.pop(name, None)  # migrate a legacy name-only key
+        key = self.binding_key(name, database_name, folder_path)
+        data[key] = {
             "project_name": project_name,
             "component_path": component_path,
+            "resolve_project": name,
+            "database_name": (database_name or "").strip(),
+            "folder_path": (folder_path or "").replace("\\", "/").strip("/"),
         }
-        tmp = self.bindings_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, self.bindings_path)
+        self._write_bindings_raw(data)
 
     def get_state(self, stale_after_s: float = 6.0) -> ResolveSessionState:
         res = self._get_studio_resolve()
@@ -316,6 +447,17 @@ class ResolveBridgeClient:
             hb = 0.0
         age = max(0.0, time.time() - hb) if hb > 0 else 9999.0
         connected = bool(raw.get("connected", True)) and hb > 0 and age <= stale_after_s
+        if connected and raw.get("resolve_alive") is False:
+            connected = False
+        elif connected and "resolve_alive" not in raw and not str(raw.get("version", "")).strip():
+            # Pre-1.4.1 bridge loops keep heartbeating from an orphaned fuscript.exe after Resolve quits
+            # (empty version/project). If no Resolve process exists, treat it as offline and ask it to stop.
+            if not self._resolve_process_running_cached():
+                connected = False
+                try:
+                    self.stop_flag_path.write_text("stop\n", encoding="utf-8")
+                except OSError:
+                    pass
         return ResolveSessionState(
             connected=connected,
             mode=("lua_bridge" if connected else "offline"),
@@ -346,6 +488,15 @@ class ResolveBridgeClient:
             elif isinstance(item, str) and item.strip():
                 names.append(item.strip())
         return list(dict.fromkeys(names))
+
+    def _resolve_process_running_cached(self, ttl_s: float = 3.0) -> bool:
+        now = time.monotonic()
+        cached = getattr(self, "_proc_check_cache", None)
+        if cached is not None and now - cached[0] < ttl_s:
+            return cached[1]
+        running = is_resolve_running()
+        self._proc_check_cache = (now, running)
+        return running
 
     def is_connected(self, stale_after_s: float = 6.0) -> bool:
         return self.get_state(stale_after_s=stale_after_s).connected
@@ -407,7 +558,7 @@ class ResolveBridgeClient:
             pass
         raise TimeoutError(
             f"Timed out waiting for DaVinci Resolve bridge response to '{action}' after {timeout_s:.1f}s. "
-            "Run Workspace → Scripts → Utility → Obol - Live Bridge in Resolve, or use Obol scripts directly inside Resolve."
+            "In Resolve, run Workspace → Scripts → Obol - Start Bridge (or use the Obol scripts directly inside Resolve)."
         )
 
     @staticmethod
@@ -838,6 +989,15 @@ class ResolveBridgeClient:
                     pm.SaveProject()
                 except Exception:
                     pass
+            # ExportProject only sees projects in the Project Manager's *current* folder: go to the linked one.
+            if params.get("database_name") or params.get("folder_path"):
+                self._navigate_pm(
+                    pm,
+                    database_name=str(params.get("database_name", "") or ""),
+                    database_type=str(params.get("database_type", "") or ""),
+                    folder_path=str(params.get("folder_path", "") or ""),
+                    create_folders=False,
+                )
             target_proj = str(params.get("project_name", "") or "").strip() or str(project.GetName())
             ok = bool(
                 pm.ExportProject(
@@ -970,7 +1130,13 @@ class ResolveBridgeClient:
         save_first: bool = True,
         project_name: str = "",
         timeout_s: float = 30.0,
+        *,
+        database_name: str = "",
+        database_type: str = "",
+        folder_path: str = "",
     ) -> dict[str, Any]:
+        """Saves and exports a Resolve project as .drp. With database/folder, navigates the Project Manager
+        there first (ExportProject only finds projects in the current Project Manager folder)."""
         return self.send_command(
             "export_project_drp",
             {
@@ -978,6 +1144,9 @@ class ResolveBridgeClient:
                 "with_stills_and_luts": bool(with_stills_and_luts),
                 "save_first": bool(save_first),
                 "project_name": project_name,
+                "database_name": database_name.strip(),
+                "database_type": database_type.strip(),
+                "folder_path": folder_path.replace("\\", "/").strip("/"),
             },
             timeout_s=timeout_s,
         )
@@ -1070,21 +1239,31 @@ class ResolveBridgeClient:
         )
 
     def write_pending_open(self, payload: dict[str, Any]) -> Path:
+        """Stages an open request for the Obol Bridge. It carries `created_at` + `request_id`: the bridge ignores
+        requests older than PENDING_OPEN_MAX_AGE_S and reports the outcome in outbox/pending_open_result.json."""
         data = dict(payload)
-        data.setdefault("ts", time.time())
+        now = time.time()
+        data.setdefault("ts", now)
+        data.setdefault("created_at", now)
+        data.setdefault("request_id", uuid.uuid4().hex[:12])
+        self.clear_pending_open_result()
         tmp = self.pending_open_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.pending_open_path)
         return self.pending_open_path
 
-    def read_pending_open(self) -> Optional[dict[str, Any]]:
+    def read_pending_open(self, max_age_s: Optional[float] = None) -> Optional[dict[str, Any]]:
         if not self.pending_open_path.is_file():
             return None
         try:
             raw = json.loads(self.pending_open_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
-        return raw if isinstance(raw, dict) else None
+        if not isinstance(raw, dict):
+            return None
+        if max_age_s is not None and is_pending_open_stale(raw, max_age_s=max_age_s):
+            return None
+        return raw
 
     def clear_pending_open(self) -> None:
         try:
@@ -1092,8 +1271,31 @@ class ResolveBridgeClient:
         except OSError:
             pass
 
-    def launch_resolve_app(self, executable_override: str = "") -> Path:
-        """Launches the DaVinci Resolve application directly (never passing a .drp CLI argument)."""
+    def read_pending_open_result(self, request_id: str = "") -> Optional[dict[str, Any]]:
+        """Reads the bridge's answer to a staged open (`status`: opened / missing / error)."""
+        if not self.pending_open_result_path.is_file():
+            return None
+        try:
+            raw = json.loads(self.pending_open_result_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        if request_id and str(raw.get("request_id") or "") not in ("", request_id):
+            return None
+        return raw
+
+    def clear_pending_open_result(self) -> None:
+        try:
+            self.pending_open_result_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def launch_resolve_app(self, executable_override: str = "") -> Optional[Path]:
+        """Launches DaVinci Resolve (never passing a .drp argument). Returns None when Resolve is already running:
+        a second launch would only raise the "already running" dialog, the staged request is enough."""
+        if is_resolve_running():
+            return None
         prof = self.hub.get_software_profile("resolve")
         exe_str = executable_override.strip() or prof.executable.strip()
         exe_path = Path(exe_str).expanduser() if exe_str else detect_resolve_executable()
@@ -1142,10 +1344,14 @@ class ResolveBridgeClient:
             "latest_drp": str(Path(latest_drp).resolve()) if latest_drp else "",
         }
         self.write_pending_open(pending_payload)
+        staged = self.read_pending_open() or {}
 
         launched_exe = ""
+        already_running = False
         if launch_if_offline:
-            launched_exe = str(self.launch_resolve_app())
+            exe = self.launch_resolve_app()
+            launched_exe = str(exe) if exe else ""
+            already_running = exe is None
 
         if wait_studio_s > 0 and self.allow_studio_api:
             deadline = time.monotonic() + wait_studio_s
@@ -1169,5 +1375,7 @@ class ResolveBridgeClient:
             "opened": False,
             "project_name": project_name.strip(),
             "pending_file": str(self.pending_open_path),
+            "request_id": str(staged.get("request_id") or ""),
             "launched_executable": launched_exe,
+            "already_running": already_running,
         }

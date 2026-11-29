@@ -63,7 +63,7 @@ To keep day-to-day navigation effortless and clutter-free, the main window uses 
 
 8. **Responsiveness, Errors & Remembered State**:
    - DCC bridge status, integration health and send targets are polled on a background thread (`gui/status_poller.py`): every 3 s while the window is active, 15 s otherwise; integration reports are cached for 60 s.
-   - File copies and bridge calls (version up, ingest, publish, create component/project, collect media, credits, Resolve snapshots, REAPER increment save, project delete) run off the UI thread via `run_with_busy_state` with a busy cursor and `n/total` progress in the status bar.
+   - File copies and bridge calls (version up, ingest, publish, create component/project, collect media, credits, Resolve Save Version, REAPER increment save, project delete) run off the UI thread via `run_with_busy_state` with a busy cursor and `n/total` progress in the status bar.
    - Unexpected errors show a dialog with a copyable traceback and are appended to `~/.obol/logs/gui_errors.log`. Dialog validation is shown inline instead of in pop-ups.
    - Remembered per user: window/splitters, last tab, last component per project, collapsed groups, and per-dialog options and size (export method, insert/update modes, copy/move, keep-names, component template).
    - Combo boxes (project, `App:`, DCC target/mode) ignore the mouse wheel unless focused; changing a component's `App:` asks first when it already has versions.
@@ -104,9 +104,11 @@ To keep day-to-day navigation effortless and clutter-free, the main window uses 
   - Unified master-detail **DCC Integrations Manager** (`⚙ Settings → DCC Integrations...` or bottom-bar `DCC` pill) showing live connection status, config-drift/health diagnostics (`✓` / `⚠` / `✗`), `Install / Update All Detected`, `Test Connection`, `Launch App`, quick folder links, quick-start guides, and Resolve project-to-component bindings management.
 - **`ReaperOpenDialog` / `ReaperImportDialog` / `ReaperExportPublishDialog` (`src/obol/gui/reaper_dialogs.py`)**:
   - Focused REAPER companion dialogs launched either directly from REAPER Actions (`obol reaper ui --mode open|import|update|publish|setup`; `setup` opens the DCC Integrations Manager) or from Obol's GUI (DCC bar `Export…`, Working-row `Import Assets into REAPER…`, inspector `Update REAPER Media / MIDI…`), supporting live `.rpp` tab opening, `repo/` + cross-component `published/` media import & session take version updating (`v001 → v002`), hybrid direct/native rendering into `published/`, and 1-click Lua ReaScript installation.
-- **`ResolveImportDialog` / `ResolveExportPublishDialog` / `ResolveProjectLinkDialog` / `ResolveRestoreSnapshotDialog` / `ResolveLinkedProjectsPickerDialog` (`src/obol/gui/resolve_dialogs.py`)**:
-  - `ResolveProjectLinkDialog` links a component to a Resolve project (or creates one); `ResolveRestoreSnapshotDialog` imports an older `working/vNNN` `.drp` snapshot; the picker (`obol resolve ui --mode projects`) lists linked projects.
-  - Focused DaVinci Resolve companion dialogs (Free & Studio compatible) for loading `repo/` and cross-component `published/` media into Resolve's Media Pool (with bin targeting, timeline append, and Media Pool clip version updating), exporting/publishing renders, Quick Exports, Deliver staging, stills, and `.drp` snapshots, and 1-click script installation.
+- **`ResolveImportDialog` / `ResolveExportPublishDialog` / `ResolveProjectLinkDialog` / `ResolveRestoreSnapshotDialog` / `ResolveLinkThisProjectDialog` / `ResolveLinkedProjectsPickerDialog` (`src/obol/gui/resolve_dialogs.py`)**:
+  - `ResolveProjectLinkDialog` is the guided **Link** dialog: one pre-selected default ("Use the open project" or "Create new project `<name>`"), the rest under **Other options ▸** (pick from the Resolve library, import a `.drp`) and **Advanced ▸** (database, folder, seed). One button: **Link & Open**. See section 3.
+  - `ResolveRestoreSnapshotDialog` is **Restore**: *Open a copy to look at* or *Roll back to vNNN*.
+  - `ResolveLinkThisProjectDialog` (`obol resolve ui --mode link`, run by *Obol - Link This Project* inside Resolve) links the open Resolve project to any component; the older picker (`--mode projects`) lists linked projects.
+  - Focused DaVinci Resolve companion dialogs (Free & Studio compatible) for loading `repo/` and cross-component `published/` media into Resolve's Media Pool (with bin targeting, timeline append, and Media Pool clip version updating), exporting/publishing renders, Quick Exports, Deliver staging and stills (with **Save Version first** on by default), and 1-click script installation.
 - **`FilmCraftImportDialog` / `FilmCraftExportPublishDialog` (`src/obol/gui/filmcraft_dialogs.py`)**:
   - Import repo/published media into a FilmCraft `.fcproj` bin and export/publish media, stills or interchange files (presets and sequences are listed in the background via the FilmCraft CLI or live bridge).
 - **`DCCMediaManagerDialog` (`src/obol/gui/media_manager_dialog.py`, `Ctrl+M`)**:
@@ -201,12 +203,18 @@ obol reaper ui --mode open|import|publish|setup [--rpp <path>]
 
 # DaVinci Resolve Integration & Media Pool / Publish Bridge
 obol resolve status [--scripts-dir <dir>] [--json]
-obol resolve install [--scripts-dir <dir>] [--exe <path>] [--json]
+obol resolve install [--scripts-dir <dir>] [--exe <path>] [--auto-start-bridge | --no-auto-start-bridge] [--json]
 obol resolve uninstall [--scripts-dir <dir>] [--json]
+obol resolve link -p <project> -t <component_path> [--resolve-project <name>] [--database <db>] [--folder <path>] [--unlink] [--json]
+obol resolve open -p <project> -t <component_path> [--create-if-missing] [--no-launch] [--json]
+obol resolve save-version -p <project> -t <component_path> [-m "Note"] [--on-mismatch error|switch|current] [--json]
+obol resolve snapshot ...                       # old name of save-version (same options)
+obol resolve register-version --drp <file> --context-file <json> -p <project> -t <component_path> [-m "Note"] [--copy] [--json]
+obol resolve restore -p <project> -t <component_path> [--version <ver>] [--rollback] [--as-name <name>] [--folder <path>] [--json]
 obol resolve bind --resolve-project <name> -p <project> -t <component_path> [--json]
 obol resolve prepare-publish -p <project> -t <component_path> [--name main] [--into-version <ver>] [--json]
 obol resolve sync-publish -p <project> -t <component_path> --name main --version <ver> [--from-working <ver>] [-m "Note"] [--json]
-obol resolve ui --mode import|publish|setup [--context-file <json>] [--result-file <json>]
+obol resolve ui --mode import|publish|setup|projects|link [--context-file <json>] [--result-file <json>]
 
 # Unified DCC Integrations Manager
 obol integrations status [--no-studio-api] [--json]
@@ -217,3 +225,38 @@ obol integrations ui [--dcc reaper|resolve]
 # Launch 3-Pane Desktop GUI
 obol gui [-p <project>] [-c <component_path>]
 ```
+
+---
+
+## 3. DaVinci Resolve (Free) Workflow
+
+Resolve keeps projects in its own Project Library database, not as files. Obol therefore stores a **link** from a component to one Resolve project, and archives the project as `.drp` files in `working/vNNN/`. With Resolve Free there is no external scripting API: Obol can only talk to Resolve while the **Obol Bridge** script runs inside it.
+
+| Word | Meaning |
+|---|---|
+| **Open in Resolve** | The one primary button: links (first time), launches Resolve, waits, opens the project |
+| **Link** | The saved pointer from a component to one Resolve project (`database` / `folder` / `name`) |
+| **Obol Bridge** | The Obol script running inside Resolve: menu item **Workspace → Scripts → Obol - Start Bridge** |
+| **Save Version** | Export the Resolve project as `.drp` into the next `working/vNNN/` |
+| **Restore** | Bring back an older saved version |
+
+Resolve menu scripts installed by Obol: *Obol - Start Bridge*, *Obol - Stop Bridge*, *Obol - Link This Project*, *Obol - Save Version*, *Obol - Load Media into Media Pool*, *Obol - Export and Publish* (also on the Deliver page), *Obol - Open Obol Studio*. Reinstalling removes the old names (*Live Bridge*, *Open Linked Project*, *Snapshot Working .drp*).
+
+**W1. First time on a machine.** Click **Open in Resolve** on a Resolve component. If the scripts aren't in Resolve yet, Obol says *"Obol needs to add a few scripts to Resolve (one time)"* → **Install** (restart Resolve if it was already running).
+
+**W2. New edit.** Create a component from the `resolve_video` template (Obol offers *Open in Resolve now*), or click **Open in Resolve**. The Link dialog opens with **Create new project `<code>_<component>`** in folder `Obol/<project code>` pre-selected → **Link & Open**. Obol launches Resolve (never twice) and the banner shows **Waiting for Resolve…**. In Resolve run **Workspace → Scripts → Obol - Start Bridge** once per session; the project is created and opened, and the banner shows **✓ `<name>` open in Resolve**. **Cancel** on the banner (or a 5-minute timeout) drops the queued request; the bridge also ignores requests older than 10 minutes.
+
+**W3. Already cutting in Resolve.** With the bridge running, **Open in Resolve** on an unlinked component pre-selects **Use the open project `<name>`**. Or, inside Resolve: **Workspace → Scripts → Obol - Link This Project** → pick the component (Resolve components first, with search).
+
+**W4. Daily work.** **Open in Resolve** focuses / switches / launches as needed. **Save Version** is on the banner, the Working tab (`Ctrl+U`), the right-click menus and inside Resolve (*Obol - Save Version*); each run writes `working/vNNN/<component>_vNNN.drp` with `resolve_project/database/folder/timeline` and `machine/user` metadata. Numbering is disk-aware (a stray `working/v005/` makes the next save `v006`). The banner shows **Last saved: vNNN · 2h ago** and turns amber when the linked project is open and the last save is older than `resolve_save_reminder_minutes` (hub config, default 60). Obol never auto-saves. If Resolve has another project open, Obol asks: *Switch to `<linked>` and save* or *Save `<open project>` instead*. Offline it offers to add a `.drp` from disk.
+
+**W5. Publish.** *Export & Publish* has **Save Version first** ticked by default; the published version records that working version as `source_working_version`.
+
+**W6. Project missing** (new PC, reinstall, deleted project). **Open in Resolve** finds the link but not the project and offers **Import latest saved version (vNNN, age) & Open** as the default, plus *Create Empty Project & Open* and *Link Different Project…*.
+
+**W7. Restore.** Right-click a working version → **Restore vNNN…**: *Open a copy to look at* (imports `<name>_vNNN`, nothing changes in Obol) or *Roll back to vNNN* (imports a new project, relinks the component to it and saves it as the next version, comment "Rolled back from vNNN"; the old project stays in Resolve).
+
+**W8. Unlink / change link.** In the component right-click menu, the Working-row menu, the banner **⋯** menu and the Link dialog. Unlink only removes the link in Obol — the Resolve project and every saved `.drp` are kept. *Change Link…* unlinks and reopens the Link dialog (cancel restores the old link).
+
+**Experimental: auto-start the Obol Bridge.** `DCC Integrations → DaVinci Resolve → "Auto-start Obol Bridge when Resolve opens (experimental)"` (or `obol resolve install --auto-start-bridge`) installs `Fusion/Scripts/Obol_AutoStart.scriptlib`, which asks Fusion to run *Obol - Start Bridge* at startup. **This is unverified on Resolve Free** — Resolve may not run `.scriptlib` files at startup, or the bridge loop may block. The script writes `~/.obol/bridge/resolve/autostart_marker.json` every time it runs, and the *Auto-Start Bridge (experimental)* health row shows whether it ever ran. If it doesn't work, untick it and reinstall (or `--no-auto-start-bridge`); the manual *Obol - Start Bridge* flow is the default and works either way.
+

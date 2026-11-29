@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -321,7 +322,7 @@ class DCCIntegrationManager:
             mode_lbl = "Studio Python API" if bridge_mode == "studio_api" else "Lua Bridge"
             bridge_detail = f"{mode_lbl} ({st['active_project'] or 'no project open'})"
         else:
-            bridge_detail = "Offline (Menu scripts inside Resolve work anytime on Free & Studio)"
+            bridge_detail = "Offline (in Resolve: Workspace → Scripts → Obol - Start Bridge)"
 
         if bridge_connected:
             overall = "connected"
@@ -335,6 +336,22 @@ class DCCIntegrationManager:
             overall = "not_installed"
         else:
             overall = "not_detected"
+
+        marker = st.get("autostart_marker")
+        if not st["autostart_installed"]:
+            autostart_detail = "Off — start the bridge with Workspace → Scripts → Obol - Start Bridge"
+        elif marker:
+            ran_at = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(marker.get("ran_at") or 0)))
+            autostart_detail = (
+                f"Ran at Resolve startup (last: {ran_at}, Resolve reachable={marker.get('resolve_reachable')}, "
+                f"bridge launched={marker.get('bridge_launched')})"
+            )
+        else:
+            autostart_detail = "Installed, but has not run yet (unverified on Resolve Free — restart Resolve to test)"
+        if st.get("legacy_scripts"):
+            needs_update = True
+            if overall == "installed":
+                overall = "needs_update"
 
         checks = [
             DCCHealthCheck(
@@ -365,9 +382,14 @@ class DCCIntegrationManager:
                 cfg_detail,
             ),
             DCCHealthCheck(
-                "Live Bridge / Studio API",
+                "Obol Bridge / Studio API",
                 "ok" if bridge_connected else "info",
                 bridge_detail,
+            ),
+            DCCHealthCheck(
+                "Auto-Start Bridge (experimental)",
+                ("ok" if marker else "warn") if st["autostart_installed"] else "info",
+                autostart_detail,
             ),
         ]
 
@@ -393,10 +415,12 @@ class DCCIntegrationManager:
 
         bindings = ResolveBridgeClient(self.hub, allow_studio_api=False).list_project_bindings()
         usage_steps = [
-            "Open DaVinci Resolve (works on both <b>Resolve Free</b> and <b>Resolve Studio</b>).",
-            "To load <code>repo/</code> or <code>published/</code> media (or update existing Media Pool clips): <b>Workspace → Scripts → Utility → Obol - Load Media into Media Pool</b>.",
-            "To render & publish from Resolve: <b>Workspace → Scripts → Utility</b> (or <b>Deliver</b>) <b>→ Obol - Export and Publish</b>.",
-            "<i>Optional for pushing from Obol GUI into Resolve Free</i>: Run <b>Obol - Live Bridge</b> from Utility scripts (stop via <b>Obol - Stop Bridge</b>).",
+            "In Obol, click <b>Open in Resolve</b> on a Resolve component. Obol links it (first time), launches Resolve and waits.",
+            "In Resolve (once per session): <b>Workspace → Scripts → Obol - Start Bridge</b>. Obol then opens the linked project by itself.",
+            "<b>Save Version</b> (Obol banner, or <b>Workspace → Scripts → Obol - Save Version</b>) exports the project as <code>.drp</code> into <code>working/vNNN/</code>.",
+            "Already cutting in Resolve? <b>Workspace → Scripts → Obol - Link This Project</b> links the open project to a component.",
+            "Load <code>repo/</code> / <code>published/</code> media: <b>Obol - Load Media into Media Pool</b>. Render &amp; publish: <b>Obol - Export and Publish</b> (also on the Deliver page).",
+            "<i>Experimental</i>: tick <b>Auto-start Obol Bridge</b> and reinstall to try starting the bridge automatically when Resolve opens (unverified on Resolve Free).",
         ]
 
         return DCCIntegrationReport(
@@ -423,6 +447,8 @@ class DCCIntegrationManager:
                 "active_project": st["active_project"],
                 "active_timeline": st["active_timeline"],
                 "studio_api_available": bool(st["studio_api_available"]),
+                "autostart_installed": bool(st["autostart_installed"]),
+                "autostart_marker": marker,
             },
         )
 
@@ -562,11 +588,13 @@ class DCCIntegrationManager:
             )
             return self.get_report("reaper", target_dir=target_dir)
         if key == "resolve":
+            auto = opts.get("auto_start_bridge")
             self.resolve_installer.install(
                 scripts_dir=target_dir,
                 configure_executable=bool(opts.get("configure_executable", True)),
                 executable_override=executable,
                 allow_studio_api=self.allow_resolve_studio_api,
+                auto_start_bridge=(None if auto is None else bool(auto)),
             )
             return self.get_report("resolve", target_dir=target_dir)
         if key == "filmcraft":
@@ -624,8 +652,8 @@ class DCCIntegrationManager:
             if not st.connected:
                 return (
                     False,
-                    "Resolve bridge offline. Inside Resolve, run Workspace → Scripts → Utility → Obol - Live Bridge "
-                    "(or use menu scripts directly — they work without a background bridge).",
+                    "Obol Bridge offline. Inside Resolve, run Workspace → Scripts → Obol - Start Bridge "
+                    "(the other Obol menu scripts work without it).",
                 )
             mode_lbl = "Studio Python API" if st.mode == "studio_api" else "Lua Bridge"
             return True, f"Connected via {mode_lbl} — {st.product_name or 'DaVinci Resolve'} {st.version} (Project: {st.project_name or 'None'})"
@@ -654,7 +682,7 @@ class DCCIntegrationManager:
     def stop_bridge(self, key: str) -> tuple[bool, str]:
         if key == "resolve":
             ResolveBridgeClient(self.hub, allow_studio_api=False).stop_lua_bridge()
-            return True, "Sent stop signal to DaVinci Resolve Lua Bridge."
+            return True, "Sent stop signal to the Obol Bridge in DaVinci Resolve."
         if key == "reaper":
             return False, "Toggle REAPER's bridge from inside REAPER via 'Custom: Obol - Toggle Bridge'."
         if key == "filmcraft":

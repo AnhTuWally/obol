@@ -69,14 +69,30 @@ class TriadActionsMixin:
                 self.active_component_path = cpath
                 self._load_active_project()
                 self.show_status_message(f"✓ Created component '{cpath}'")
+                if self.active_snapshot is not None and self.active_snapshot.software == "resolve":
+                    self._offer_open_in_resolve(cpath)
 
             self._run_long_op(_work, _done, busy=f"Creating component '{cpath}'…", error_title="Create Component Failed")
+
+    def _offer_open_in_resolve(self, cpath: str) -> None:
+        """A new Resolve component offers "Open in Resolve now" (W2: links, launches and opens in one go)."""
+        if QApplication.platformName() == "offscreen":
+            return  # headless runs never block on a question box
+        ans = QMessageBox.question(
+            self,
+            "Open in Resolve",
+            f"Created '{cpath}'. Open in Resolve now?\n\n"
+            "Obol creates the Resolve project, launches Resolve and opens it.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans == QMessageBox.StandardButton.Yes:
+            self._action_open_resolve_project()
 
     def _action_version_up_working(self, source_version: Optional[int] = None) -> None:
         if not self.active_project_root or not self.active_component_path:
             return
         if self.active_snapshot and self.active_snapshot.software == "resolve":
-            self._action_resolve_snapshot_drp()
+            self._action_resolve_save_version()
             return
         self._flush_pending_metadata_if_autosave()
         src_v = source_version if source_version is not None else self._selected_working_version()

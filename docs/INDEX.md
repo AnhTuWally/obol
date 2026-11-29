@@ -44,7 +44,8 @@ d:\tu_tools\obol\
 │   ├── ARCHITECTURE_AND_STORAGE.md       # Folder rules, TOML/JSONL schemas, storage & reconciler
 │   ├── TEMPLATES_AND_PLUGINS.md          # 3-Tier templates, 2-Tier software profiles & DCC plugins
 │   ├── SERVER_CLIENT_SYNC.md             # Client root, optional SMB Vault & selective checkout
-│   └── GUI_AND_CLI_GUIDE.md              # 3-Pane PySide6 GUI, dark theme, dialogs & CLI reference
+│   ├── GUI_AND_CLI_GUIDE.md              # 3-Pane PySide6 GUI, dialogs, CLI reference & Resolve Free workflow (W1–W8)
+│   └── resolve-workflow-plan.md          # Resolve Free workflow plan (implemented; deviations listed there)
 ├── src/
 │   └── obol/
 │       ├── __init__.py                   # Package version
@@ -68,7 +69,8 @@ d:\tu_tools\obol\
 │       │   ├── resolve.py                # DaVinci Resolve (.drp) plugin
 │       │   ├── resolve_bridge.py         # Dual-mode Resolve client (Studio Python API + Atomic JSON IPC)
 │       │   ├── resolve_scripts.py        # Pure-Lua Resolve menu & live bridge script generators
-│       │   ├── resolve_installer.py      # 1-click DaVinci Resolve script installer/uninstaller
+│       │   ├── resolve_installer.py      # 1-click DaVinci Resolve script installer/uninstaller (+ experimental auto-start)
+│       │   ├── resolve_snapshot.py       # Resolve Save Version / Restore service (the single .drp archive path)
 │       │   ├── filmcraft.py              # FilmCraft NLE (.fcproj) JSON plugin & external media collector
 │       │   ├── filmcraft_bridge.py       # Dual-mode FilmCraft client (TCP --control bridge + headless CLI)
 │       │   ├── filmcraft_installer.py    # FilmCraft bridge config & --control launcher installer

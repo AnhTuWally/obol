@@ -32,8 +32,8 @@ class ResolvePlugin:
         return [
             PluginAction(
                 "resolve_link",
-                "Link / Create Resolve Project...",
-                "Link this Obol component to a live DaVinci Resolve project or create a new one",
+                "Link to Resolve Project...",
+                "Link this Obol component to a DaVinci Resolve project (or create one)",
             ),
             PluginAction(
                 "resolve_import",
@@ -46,9 +46,9 @@ class ResolvePlugin:
                 "Render or export from DaVinci Resolve into published/<deliverable>/vNNN/",
             ),
             PluginAction(
-                "resolve_snapshot",
-                "Snapshot .drp Working Version",
-                "Export the current Resolve project as a versioned .drp file in working/vNNN/",
+                "resolve_save_version",
+                "Save Version",
+                "Export the linked Resolve project as .drp into the next working/vNNN/",
             ),
             PluginAction(
                 "resolve_setup",

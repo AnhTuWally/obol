@@ -5,10 +5,11 @@ Mixed into `ObolMainWindow` (see app.py); methods rely on widgets and state crea
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QInputDialog,
     QMessageBox,
@@ -33,13 +34,16 @@ from obol.gui.resolve_dialogs import (
     ResolveExportPublishDialog,
     ResolveProjectLinkDialog,
     ResolveRestoreSnapshotDialog,
+    confirm_resolve_unlink,
 )
 from obol.gui.tokens import (
     ICON_SM,
     INFO_PALE,
     TEXT_SECONDARY,
+    WARNING,
 )
-from obol.plugins.resolve_bridge import ResolveSessionState
+from obol.plugins.resolve_bridge import ResolveSessionState, is_resolve_running
+from obol.plugins.resolve_snapshot import save_resolve_version
 from obol.plugins.send_registry import DCCSendContext, DCCSendResult, ResolvedDCCTarget
 
 
@@ -607,6 +611,50 @@ class DccMixin:
         mode = "timeline" if append_to_timeline else "media_pool"
         self._dispatch_send_to_dcc("resolve", paths, mode_id=mode)
 
+    # ------------------------------------------------------------------------------------------------------
+    # DaVinci Resolve: Open in Resolve / Link / Obol Bridge / Save Version / Restore
+    # ------------------------------------------------------------------------------------------------------
+    _RESOLVE_WAIT_TIMEOUT_S = 300.0
+    _RESOLVE_WAIT_POLL_MS = 1000
+
+    @staticmethod
+    def _resolve_age_text(iso_str: str) -> tuple[str, float]:
+        """('2h ago', age in minutes) for an ISO timestamp; ('', -1) when it can't be parsed."""
+        try:
+            ts = datetime.fromisoformat(str(iso_str).replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return "", -1.0
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        minutes = max(0.0, (datetime.now(timezone.utc) - ts).total_seconds() / 60.0)
+        if minutes < 1:
+            txt = "just now"
+        elif minutes < 60:
+            txt = f"{int(minutes)} min ago"
+        elif minutes < 60 * 24:
+            txt = f"{int(minutes // 60)}h ago"
+        else:
+            txt = f"{int(minutes // (60 * 24))}d ago"
+        return txt, minutes
+
+    def _resolve_latest_drp(self) -> tuple[Optional[Path], str]:
+        """Latest saved .drp of the active component and a label like 'v007, 2h ago'."""
+        snap = self.active_snapshot
+        if not snap or not snap.working_versions or not self.active_project_root or not self.active_component_path:
+            return None, ""
+        last_w = snap.working_versions[-1]
+        cand = (self.active_project_root / self.active_component_path / last_w.primary_file).resolve()
+        if not (cand.is_file() and cand.suffix.lower() == ".drp"):
+            return None, ""
+        age, _ = self._resolve_age_text(last_w.created_at)
+        return cand, f"{last_w.version_label}, {age}" if age else last_w.version_label
+
+    def _resolve_wait_for_active(self) -> Optional[dict[str, Any]]:
+        w = getattr(self, "_resolve_wait", None)
+        if w and w.get("component") == self.active_component_path and w.get("project_root") == self.active_project_root:
+            return w
+        return None
+
     def _refresh_resolve_project_banner(self, state: Optional[Any] = None) -> None:
         if not hasattr(self, "resolve_project_banner"):
             return
@@ -624,6 +672,12 @@ class DccMixin:
             if self._last_resolve_state is not None and self._last_resolve_state is not state:
                 return  # a synchronous (offscreen) poll already re-rendered the banner
         rst = state if state is not None else ResolveSessionState()
+        waiting = self._resolve_wait_for_active()
+        last_w = snap.working_versions[-1] if snap.working_versions else None
+        age_txt, age_min = self._resolve_age_text(last_w.created_at) if last_w else ("", -1.0)
+        linked_open = bool(link and link.project_name and rst.connected and rst.project_name == link.project_name)
+        threshold = max(1, int(getattr(self.hub.config, "resolve_save_reminder_minutes", 60) or 60))
+        save_overdue = bool(linked_open and last_w is not None and age_min > threshold)
         sig = (
             snap.component_path,
             link.project_name if link else "",
@@ -632,48 +686,104 @@ class DccMixin:
             bool(rst.connected),
             rst.project_name,
             rst.timeline_name,
+            bool(waiting),
+            last_w.version if last_w else 0,
+            age_txt,
+            save_overdue,
+            getattr(self, "_resolve_banner_note", ""),
         )
         if sig == getattr(self, "_resolve_banner_sig", None):
             return
         self._resolve_banner_sig = sig
 
+        # Last saved: vNNN · <age>, amber once overdue while the linked project is open (never auto-saves)
+        if last_w is not None:
+            self.resolve_banner_saved_label.setText(
+                f"Last saved: {last_w.version_label} · {age_txt}" if age_txt else f"Last saved: {last_w.version_label}"
+            )
+        else:
+            self.resolve_banner_saved_label.setText("No saved versions yet")
+        self.resolve_banner_saved_label.setStyleSheet(f"color: {WARNING};" if save_overdue else "")
+        self.resolve_banner_saved_label.setToolTip(
+            f"More than {threshold} min since the last Save Version — consider saving." if save_overdue else ""
+        )
+
+        self.resolve_cancel_wait_btn.setVisible(bool(waiting))
+        self.resolve_open_btn.setEnabled(not waiting)
         if link and link.project_name:
             loc_parts = [p for p in (link.database_name, link.folder_path) if p]
             loc_txt = f"  <span style='color:#9ca3af'>({' / '.join(loc_parts)})</span>" if loc_parts else ""
             self.resolve_banner_title.setText(f"<b>Resolve Project:</b> {link.project_name}{loc_txt}")
-            if rst.connected and rst.project_name == link.project_name:
+        else:
+            self.resolve_banner_title.setText("<b>Resolve Project:</b> Not linked")
+
+        if waiting:
+            if rst.connected:
+                self.resolve_banner_sub.setText(f"Obol Bridge connected — opening '{waiting['link'].project_name}'…")
+            elif waiting.get("autostart"):
+                self.resolve_banner_sub.setText(
+                    "Waiting for Resolve… (the Obol Bridge should start by itself — if not: "
+                    "Workspace → Scripts → Obol - Start Bridge)"
+                )
+            else:
+                self.resolve_banner_sub.setText("Waiting for Resolve…  In Resolve: Workspace → Scripts → Obol - Start Bridge")
+            self.resolve_banner_status_pill.setText("Waiting…")
+            self.resolve_banner_status_pill.setObjectName("StatusPillLocal")
+            self.resolve_open_btn.setText("Open in Resolve")
+        elif link and link.project_name:
+            if linked_open:
+                note = getattr(self, "_resolve_banner_note", "")
                 tl_txt = f" • Timeline: {rst.timeline_name}" if rst.timeline_name else ""
-                self.resolve_banner_sub.setText(f"Live in DaVinci Resolve{tl_txt}")
+                self.resolve_banner_sub.setText(note or f"Open in DaVinci Resolve{tl_txt}")
                 self.resolve_banner_status_pill.setText("Active in Resolve")
                 self.resolve_banner_status_pill.setObjectName("StatusPillOnline")
-                self.resolve_open_btn.setText("Open in Resolve")
             elif rst.connected:
                 other = rst.project_name or "(Project Manager)"
                 self.resolve_banner_sub.setText(f"Currently open in Resolve: {other}")
                 self.resolve_banner_status_pill.setText("Other Project Open")
                 self.resolve_banner_status_pill.setObjectName("StatusPillLocal")
-                self.resolve_open_btn.setText("Switch in Resolve")
             else:
-                self.resolve_banner_sub.setText("Resolve is offline — click Open in Resolve to launch & queue this project.")
+                self.resolve_banner_sub.setText("Resolve is offline — Open in Resolve launches it and opens this project.")
                 self.resolve_banner_status_pill.setText("Resolve Offline")
                 self.resolve_banner_status_pill.setObjectName("StatusPillOffline")
-                self.resolve_open_btn.setText("Open in Resolve")
+            self.resolve_open_btn.setText("Open in Resolve")
         else:
-            self.resolve_banner_title.setText("<b>Resolve Project:</b> Not linked")
-            self.resolve_banner_sub.setText(
-                "Link an existing Resolve project or create a new one so Obol opens it consistently."
-            )
+            self.resolve_banner_sub.setText("Click Open in Resolve: Obol links, launches and opens the project for you.")
             self.resolve_banner_status_pill.setText("Not Linked")
             self.resolve_banner_status_pill.setObjectName("StatusPillLocal")
-            self.resolve_open_btn.setText("Link & Open…")
+            self.resolve_open_btn.setText("Open in Resolve")
 
         st_obj = self.resolve_banner_status_pill.style()
         st_obj.unpolish(self.resolve_banner_status_pill)
         st_obj.polish(self.resolve_banner_status_pill)
 
-    def _action_link_resolve_project(self) -> None:
+    def _force_resolve_banner_refresh(self) -> None:
+        self._resolve_banner_sig = None
+        self._refresh_resolve_project_banner(state=self._last_resolve_state)
+
+    def _populate_resolve_banner_menu(self) -> None:
+        menu = self.resolve_banner_menu
+        menu.clear()
+        snap = self.active_snapshot
+        link = snap.resolve_link if snap else None
+        linked = bool(link and link.project_name)
+        menu.addAction("Open in Resolve", self._action_open_resolve_project)
+        menu.addAction("Save Version", lambda: self._action_resolve_save_version())
+        if snap and snap.working_versions:
+            last_v = snap.working_versions[-1].version
+            menu.addAction(f"Restore v{last_v:03d}…", lambda v=last_v: self._action_restore_resolve_snapshot(v))
+        menu.addSeparator()
+        menu.addAction("Change Link…" if linked else "Link…", self._action_change_resolve_link)
+        act_unlink = menu.addAction("Unlink…", lambda: self._action_unlink_resolve_project())
+        act_unlink.setEnabled(linked)
+        menu.addSeparator()
+        menu.addAction("Resolve Integration…", lambda: self.open_integrations_manager_dialog("resolve"))
+
+    # ---- Link / Unlink / Change link -------------------------------------------------------------------
+    def _action_link_resolve_project(self) -> bool:
+        """Opens the Link dialog; on [Link & Open] it opens the project (live, or launch-and-wait offline)."""
         if not self.active_project_root or not self.active_component_path:
-            return
+            return False
         dlg = ResolveProjectLinkDialog(
             self,
             self.hub,
@@ -682,151 +792,342 @@ class DccMixin:
             self.active_project_root,
             self.active_component_path,
         )
-        if dlg.exec() == ResolveProjectLinkDialog.DialogCode.Accepted:
-            self._refresh_component_triad()
-            if dlg.unlinked:
-                self.show_status_message("Unlinked DaVinci Resolve project")
-            elif dlg.saved_link:
-                self.show_status_message(f"✓ Linked Resolve project '{dlg.saved_link.project_name}'")
+        if dlg.exec() != ResolveProjectLinkDialog.DialogCode.Accepted:
+            return False
+        self._apply_resolve_link_dialog_result(dlg)
+        return True
 
+    def _apply_resolve_link_dialog_result(self, dlg: Any) -> None:
+        self._refresh_component_triad()
+        if dlg.unlinked:
+            self.show_status_message("Unlinked the Resolve project (the project and saved versions are kept)")
+            return
+        if dlg.saved_link:
+            self.show_status_message(f"✓ Linked to Resolve project '{dlg.saved_link.project_name}'")
+            plan = dlg.open_plan or {}
+            self._open_resolve_link(
+                dlg.saved_link,
+                create_if_missing=bool(plan.get("create_if_missing")),
+                seed_drp=plan.get("seed_drp"),
+            )
+
+    def _action_unlink_resolve_project(self, confirm: bool = True) -> bool:
+        if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
+            return False
+        link = self.active_snapshot.resolve_link
+        if link is None or not link.project_name:
+            return False
+        if confirm and not confirm_resolve_unlink(self, link):
+            return False
+        self.workspace.set_resolve_link(self.active_project_root, self.active_component_path, None)
+        self._refresh_component_triad()
+        self.show_status_message(f"Unlinked '{link.project_name}' — the Resolve project and saved versions are kept")
+        return True
+
+    def _action_change_resolve_link(self) -> bool:
+        """Change link…: unlink, then reopen the Link dialog (the ledger keeps both RESOLVE_LINK_UPDATED events).
+        Cancelling the dialog restores the previous link."""
+        if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
+            return False
+        prev = self.active_snapshot.resolve_link
+        proot, comp = self.active_project_root, self.active_component_path
+        if prev is not None and prev.project_name:
+            self.workspace.set_resolve_link(proot, comp, None)
+            self._refresh_component_triad()
+        if self._action_link_resolve_project():
+            return True
+        if prev is not None and prev.project_name:
+            self.workspace.set_resolve_link(proot, comp, prev)
+            self._refresh_component_triad()
+        return False
+
+    # ---- Open in Resolve ---------------------------------------------------------------------------------
     def _action_open_resolve_project(self) -> None:
+        """The one primary button: links (if needed), launches Resolve (if needed), waits and opens the project."""
         if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
             return
         link = self.active_snapshot.resolve_link
         if link is None or not link.project_name:
             self._action_link_resolve_project()
             return
+        self._open_resolve_link(link)
 
-        latest_drp: Optional[Path] = None
-        if self.active_snapshot.working_versions:
-            last_w = self.active_snapshot.working_versions[-1]
-            cand = (self.active_project_root / self.active_component_path / last_w.primary_file).resolve()
-            if cand.is_file() and cand.suffix.lower() == ".drp":
-                latest_drp = cand
-
-        if self.resolve_bridge.is_connected():
+    def _open_resolve_link(
+        self,
+        link: Any,
+        *,
+        create_if_missing: bool = False,
+        seed_drp: Optional[Path] = None,
+    ) -> None:
+        latest_drp, _ = self._resolve_latest_drp()
+        bridge = self.resolve_bridge
+        if bridge.is_connected():
             try:
                 with busy_cursor():
-                    res = self.resolve_bridge.open_project(
+                    res = bridge.open_project(
                         link.project_name,
                         database_name=link.database_name,
                         database_type=link.database_type,
                         folder_path=link.folder_path,
-                        create_if_missing=False,
+                        create_if_missing=create_if_missing,
+                        seed_drp=seed_drp,
                     )
             except Exception as exc:
                 QMessageBox.warning(self, "Open in Resolve", str(exc))
                 return
-
-            if res.get("opened"):
-                self._refresh_resolve_project_banner()
-                msg = (
-                    f"✓ '{link.project_name}' is already open in DaVinci Resolve"
-                    if res.get("already_open")
-                    else f"✓ Opened '{link.project_name}' in DaVinci Resolve"
-                )
-                self.show_status_message(msg)
-                return
-
-            if res.get("missing"):
-                box = QMessageBox(self)
-                box.setWindowTitle("Resolve Project Not Found")
-                box.setIcon(QMessageBox.Icon.Question)
-                box.setText(
-                    f"DaVinci Resolve project '{link.project_name}' was not found in the Project Library on this machine."
-                )
-                btn_import = None
-                if latest_drp is not None:
-                    last_lbl = self.active_snapshot.working_versions[-1].version_label
-                    btn_import = box.addButton(
-                        f"Import Latest .drp ({last_lbl}) & Open",
-                        QMessageBox.ButtonRole.AcceptRole,
-                    )
-                btn_create = box.addButton("Create Empty Project & Open", QMessageBox.ButtonRole.ActionRole)
-                btn_relink = box.addButton("Link Different Project…", QMessageBox.ButtonRole.ActionRole)
-                box.addButton(QMessageBox.StandardButton.Cancel)
-                box.exec()
-                clicked = box.clickedButton()
-                bridge = self.resolve_bridge
-                if btn_import is not None and clicked == btn_import:
-                    drp = latest_drp
-                    self._run_long_op(
-                        lambda: bridge.import_project_drp(
-                            drp,
-                            link.project_name,
-                            database_name=link.database_name,
-                            database_type=link.database_type,
-                            folder_path=link.folder_path,
-                            open_after=True,
-                        ),
-                        lambda _r: (
-                            self._refresh_resolve_project_banner(),
-                            self.show_status_message(f"✓ Imported latest .drp and opened '{link.project_name}' in Resolve"),
-                        ),
-                        busy=f"Importing .drp into Resolve as '{link.project_name}'…",
-                        error_title="Open in Resolve Failed",
-                    )
-                elif clicked == btn_create:
-                    self._run_long_op(
-                        lambda: bridge.create_project(
-                            link.project_name,
-                            database_name=link.database_name,
-                            database_type=link.database_type,
-                            folder_path=link.folder_path,
-                        ),
-                        lambda _r: (
-                            self._refresh_resolve_project_banner(),
-                            self.show_status_message(f"✓ Created & opened '{link.project_name}' in DaVinci Resolve"),
-                        ),
-                        busy=f"Creating Resolve project '{link.project_name}'…",
-                        error_title="Open in Resolve Failed",
-                    )
-                elif clicked == btn_relink:
-                    self._action_link_resolve_project()
-                return
-
-            # Connected but neither opened nor missing: don't launch a second Resolve instance.
-            err = str(res.get("error") or res.get("message") or "Resolve did not confirm the project switch")
-            self.show_status_message(f"⚠ Could not open '{link.project_name}' in Resolve: {err}", 8000)
+            self._handle_resolve_open_outcome(link, res)
             return
 
-        # Resolve is currently offline -> stage pending_open.json and launch Resolve app
+        # Offline: first-run script check, stage the request, launch Resolve (unless running) and wait.
+        if not self._ensure_resolve_scripts_installed():
+            return
         try:
-            self.resolve_bridge.open_or_stage_project(
+            res = bridge.open_or_stage_project(
                 link.project_name,
                 database_name=link.database_name,
                 database_type=link.database_type,
                 folder_path=link.folder_path,
-                create_if_missing=False,
+                create_if_missing=create_if_missing,
+                seed_drp=seed_drp,
                 latest_drp=latest_drp,
                 launch_if_offline=True,
                 wait_studio_s=0.0,
             )
-            # Non-modal: the hint lives in the status bar (and its tooltip) instead of a blocking box.
-            self.status_feedback_label.setToolTip(
-                "Resolve Studio: once Resolve has loaded, click 'Open in Resolve' again.\n"
-                "Resolve Free: run Workspace → Scripts → Utility → 'Obol - Open Linked Project' "
-                "(or start 'Obol - Live Bridge') inside Resolve."
-            )
-            self.show_status_message(
-                f"Launched DaVinci Resolve • Queued '{link.project_name}' — click Open in Resolve again once it has loaded",
-                10000,
-            )
         except Exception as exc:
-            QMessageBox.warning(self, "Launch DaVinci Resolve", str(exc))
+            bridge.clear_pending_open()
+            QMessageBox.warning(self, "Open in Resolve", str(exc))
+            return
+        if res.get("mode") == "live":
+            self._handle_resolve_open_outcome(link, res)
+            return
+        self._start_resolve_wait(link, str(res.get("request_id") or ""), bool(res.get("already_running")))
 
-    def _action_resolve_snapshot_drp(self) -> None:
+    def _handle_resolve_open_outcome(self, link: Any, res: dict[str, Any]) -> None:
+        """Shared by the live path and the post-launch path (pending_open_result.json)."""
+        status = str(res.get("status") or "")
+        if not status:
+            status = "opened" if res.get("opened") else ("missing" if res.get("missing") else "error")
+        if status == "opened":
+            self._resolve_banner_note = f"✓ {link.project_name} open in Resolve"
+            self._request_dcc_status_refresh()
+            self._force_resolve_banner_refresh()
+            if res.get("already_open"):
+                self.show_status_message(f"✓ '{link.project_name}' is already open in DaVinci Resolve")
+            elif res.get("created"):
+                self.show_status_message(f"✓ Created and opened '{link.project_name}' in DaVinci Resolve")
+            else:
+                self.show_status_message(f"✓ {link.project_name} open in Resolve")
+            return
+        if status == "missing":
+            latest_drp, _ = self._resolve_latest_drp()
+            self._handle_resolve_missing(link, latest_drp)
+            return
+        err = str(res.get("error") or res.get("message") or "Resolve did not confirm the project switch")
+        self.show_status_message(f"⚠ Could not open '{link.project_name}' in Resolve: {err}", 8000)
+
+    def _ensure_resolve_scripts_installed(self) -> bool:
+        """W1: offers the one-time script install before relying on 'Obol - Start Bridge'."""
+        try:
+            installed = self.resolve_installer.scripts_installed()
+        except Exception:
+            installed = None
+        if installed is None or installed:
+            return True  # can't tell (Scripts folder not found) or all good
+        running = is_resolve_running()
+        box = QMessageBox(self)
+        box.setWindowTitle("Set Up Resolve")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText("Obol needs to add a few scripts to Resolve (one time).")
+        if running:
+            box.setInformativeText("Restart Resolve so the scripts appear.")
+        btn_install = box.addButton("Install", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(btn_install)
+        box.exec()
+        if box.clickedButton() != btn_install:
+            return False
+        try:
+            self.resolve_installer.install(allow_studio_api=False)
+        except Exception as exc:
+            QMessageBox.warning(self, "Install Resolve Scripts", str(exc))
+            return False
+        self.show_status_message(
+            "✓ Installed the Obol scripts into Resolve" + (" — restart Resolve so they appear" if running else "")
+        )
+        return True
+
+    # ---- waiting for Resolve (non-modal banner state) ----------------------------------------------------
+    def _start_resolve_wait(self, link: Any, request_id: str = "", already_running: bool = False) -> None:
+        try:
+            autostart = bool(self.resolve_installer.autostart_installed())
+        except Exception:
+            autostart = False
+        self._resolve_banner_note = ""
+        self._resolve_wait = {
+            "link": link,
+            "request_id": request_id,
+            "started": time.monotonic(),
+            "component": self.active_component_path,
+            "project_root": self.active_project_root,
+            "autostart": autostart,
+            "already_running": already_running,
+        }
+        timer = getattr(self, "_resolve_wait_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setInterval(self._RESOLVE_WAIT_POLL_MS)
+            timer.timeout.connect(self._on_resolve_wait_tick)
+            self._resolve_wait_timer = timer
+        timer.start()
+        self._force_resolve_banner_refresh()
+        verb = "Resolve is already running" if already_running else "Launched DaVinci Resolve"
+        hint = "" if autostart else " — in Resolve run Workspace → Scripts → Obol - Start Bridge"
+        self.show_status_message(f"{verb} • waiting to open '{link.project_name}'{hint}", 10000)
+
+    def _finish_resolve_wait(self) -> None:
+        self._resolve_wait = None
+        timer = getattr(self, "_resolve_wait_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._force_resolve_banner_refresh()
+
+    def _cancel_resolve_wait(self, message: str = "Stopped waiting for Resolve") -> None:
+        self.resolve_bridge.clear_pending_open()
+        self.resolve_bridge.clear_pending_open_result()
+        self._finish_resolve_wait()
+        self.show_status_message(message)
+
+    def _on_resolve_wait_tick(self) -> None:
+        w = getattr(self, "_resolve_wait", None)
+        if not w:
+            timer = getattr(self, "_resolve_wait_timer", None)
+            if timer is not None:
+                timer.stop()
+            return
+        bridge = self.resolve_bridge
+        link = w["link"]
+        result = bridge.read_pending_open_result(w.get("request_id", ""))
+        if result is not None:
+            bridge.clear_pending_open_result()
+            self._finish_resolve_wait()
+            self._handle_resolve_open_outcome(link, result)
+            return
+
+        st = bridge.get_state()
+        if st.connected and st.mode == "studio_api":
+            # Studio never reads pending_open.json: open it directly now that Resolve answers.
+            bridge.clear_pending_open()
+            self._finish_resolve_wait()
+            self._open_resolve_link(link)
+            return
+        if st.connected and st.project_name == link.project_name and bridge.read_pending_open() is None:
+            # An older bridge script without pending_open_result.json: the open project tells us enough.
+            self._finish_resolve_wait()
+            self._handle_resolve_open_outcome(link, {"status": "opened"})
+            return
+        if st.connected != bool(getattr(self._last_resolve_state, "connected", False)):
+            self._last_resolve_state = st
+            self._force_resolve_banner_refresh()
+        if time.monotonic() - float(w["started"]) > self._RESOLVE_WAIT_TIMEOUT_S:
+            self._cancel_resolve_wait(
+                f"Gave up waiting for Resolve to open '{link.project_name}' — click Open in Resolve to try again"
+            )
+
+    # ---- missing project chooser (W6) --------------------------------------------------------------------
+    def _build_resolve_missing_box(self, link: Any, latest_drp: Optional[Path]) -> tuple[QMessageBox, dict[str, Any]]:
+        box = QMessageBox(self)
+        box.setWindowTitle("Resolve Project Not Found")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"'{link.project_name}' isn't in this machine's Resolve Project Library.")
+        buttons: dict[str, Any] = {}
+        if latest_drp is not None:
+            _, label = self._resolve_latest_drp()
+            buttons["import"] = box.addButton(
+                f"Import latest saved version ({label or latest_drp.name}) && Open", QMessageBox.ButtonRole.AcceptRole
+            )
+        buttons["create"] = box.addButton("Create Empty Project && Open", QMessageBox.ButtonRole.ActionRole)
+        buttons["relink"] = box.addButton("Link Different Project…", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(buttons.get("import") or buttons["create"])
+        return box, buttons
+
+    def _ask_resolve_missing_choice(self, link: Any, latest_drp: Optional[Path]) -> str:
+        """Returns 'import' / 'create' / 'relink' / '' (cancel)."""
+        box, buttons = self._build_resolve_missing_box(link, latest_drp)
+        box.exec()
+        clicked = box.clickedButton()
+        return next((k for k, b in buttons.items() if b is clicked), "")
+
+    def _handle_resolve_missing(self, link: Any, latest_drp: Optional[Path]) -> None:
+        choice = self._ask_resolve_missing_choice(link, latest_drp)
+        bridge = self.resolve_bridge
+
+        def _opened(msg: str) -> Any:
+            def _done(_r: Any) -> None:
+                self._resolve_banner_note = f"✓ {link.project_name} open in Resolve"
+                self._request_dcc_status_refresh()
+                self._force_resolve_banner_refresh()
+                self.show_status_message(msg)
+
+            return _done
+
+        if choice == "import" and latest_drp is not None:
+            drp = latest_drp
+            self._run_long_op(
+                lambda: bridge.import_project_drp(
+                    drp,
+                    link.project_name,
+                    database_name=link.database_name,
+                    database_type=link.database_type,
+                    folder_path=link.folder_path,
+                    open_after=True,
+                ),
+                _opened(f"✓ Imported the latest saved version and opened '{link.project_name}' in Resolve"),
+                busy=f"Importing the latest saved version into Resolve as '{link.project_name}'…",
+                error_title="Open in Resolve Failed",
+            )
+        elif choice == "create":
+            self._run_long_op(
+                lambda: bridge.create_project(
+                    link.project_name,
+                    database_name=link.database_name,
+                    database_type=link.database_type,
+                    folder_path=link.folder_path,
+                ),
+                _opened(f"✓ Created and opened '{link.project_name}' in DaVinci Resolve"),
+                busy=f"Creating Resolve project '{link.project_name}'…",
+                error_title="Open in Resolve Failed",
+            )
+        elif choice == "relink":
+            self._action_change_resolve_link()
+
+    # ---- Save Version (one code path: plugins/resolve_snapshot.py) ---------------------------------------
+    def _ask_resolve_mismatch(self, linked_name: str, open_name: str) -> str:
+        """Returns 'switch' / 'current' / '' (cancel)."""
+        box = QMessageBox(self)
+        box.setWindowTitle("Different Resolve Project Open")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"This component is linked to '{linked_name}', but Resolve has '{open_name}' open.")
+        btn_switch = box.addButton(f"Switch to '{linked_name}' and save", QMessageBox.ButtonRole.AcceptRole)
+        btn_current = box.addButton(f"Save '{open_name}' instead", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(btn_switch)
+        box.exec()
+        if box.clickedButton() == btn_switch:
+            return "switch"
+        if box.clickedButton() == btn_current:
+            return "current"
+        return ""
+
+    def _action_resolve_save_version(self, comment: str = "") -> None:
         if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
             return
         rst = self.resolve_bridge.get_state()
         if not rst.connected:
             ans = QMessageBox.question(
                 self,
-                "Resolve Offline — Snapshot .drp",
-                "DaVinci Resolve is not currently connected.\n\n"
-                "To snapshot a live Resolve project into working/vNNN/, connect via Resolve Studio or run "
-                "'Obol - Snapshot Working .drp' inside Resolve.\n\n"
-                "Would you like to ingest an existing .drp file from disk instead?",
+                "Save Version",
+                "Resolve isn't running. Add a .drp file from disk instead?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if ans == QMessageBox.StandardButton.Yes:
@@ -834,79 +1135,30 @@ class DccMixin:
             return
 
         link = self.active_snapshot.resolve_link
+        on_mismatch = "error"
         if link and link.project_name and rst.project_name and rst.project_name != link.project_name:
-            box = QMessageBox(self)
-            box.setWindowTitle("Different Resolve Project Open")
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setText(
-                f"This component is linked to '{link.project_name}', but Resolve currently has '{rst.project_name}' open."
-            )
-            btn_switch = box.addButton(f"Switch to '{link.project_name}' & Snapshot", QMessageBox.ButtonRole.AcceptRole)
-            btn_current = box.addButton(f"Snapshot '{rst.project_name}' Anyway", QMessageBox.ButtonRole.ActionRole)
-            box.addButton(QMessageBox.StandardButton.Cancel)
-            box.exec()
-            if box.clickedButton() == btn_switch:
-                try:
-                    self.resolve_bridge.open_project(
-                        link.project_name,
-                        database_name=link.database_name,
-                        database_type=link.database_type,
-                        folder_path=link.folder_path,
-                    )
-                    rst = self.resolve_bridge.get_state()
-                except Exception as exc:
-                    QMessageBox.warning(self, "Switch Resolve Project Failed", str(exc))
-                    return
-            elif box.clickedButton() != btn_current:
+            on_mismatch = self._ask_resolve_mismatch(link.project_name, rst.project_name)
+            if not on_mismatch:
                 return
 
-        proj_label = rst.project_name or (link.project_name if link else "Resolve")
-        tmp_drp = self.resolve_bridge.tmp_dir / f"{self.active_component_path.split('/')[-1]}_snapshot.drp"
         project_root, comp = self.active_project_root, self.active_component_path
-        bridge = self.resolve_bridge
+        bridge, ws = self.resolve_bridge, self.workspace
+        proj_label = (link.project_name if (link and on_mismatch != "current") else rst.project_name) or "Resolve"
 
         def _work() -> Any:
-            bridge.export_project_drp(tmp_drp, with_stills_and_luts=True, save_first=True)
-            if not tmp_drp.is_file():
-                raise RuntimeError("Resolve did not write the .drp snapshot file.")
-            custom_meta = {
-                "resolve_project": proj_label,
-                "resolve_database": rst.database_name,
-                "resolve_folder": rst.folder_path,
-                "resolve_timeline": rst.timeline_name,
-            }
-            custom_meta = {k: v for k, v in custom_meta.items() if v}
-            bundle = self.workspace.ingest_working_files(
-                project_root=project_root,
-                component_path=comp,
-                source_paths=[tmp_drp],
-                comment=f"Resolve .drp snapshot ({proj_label})",
-                copy_mode="move",
-                custom=custom_meta,
-            )
-            if link is None and rst.project_name:
-                from obol.core.models import ResolveProjectLink
-
-                self.workspace.set_resolve_link(
-                    project_root,
-                    comp,
-                    ResolveProjectLink(
-                        project_name=rst.project_name,
-                        database_name=rst.database_name,
-                        database_type=rst.database_type,
-                        folder_path=rst.folder_path,
-                    ),
-                )
-            return bundle
+            return save_resolve_version(ws, bridge, project_root, comp, comment=comment, on_mismatch=on_mismatch)
 
         def _done(bundle: Any) -> None:
             self._refresh_component_triad()
-            self.show_status_message(f"✓ Saved Resolve .drp snapshot → working/{bundle.version_label}")
+            self._force_resolve_banner_refresh()
+            self.show_status_message(f"✓ Saved version {bundle.version_label} (working/{bundle.version_label})")
 
-        self._run_long_op(
-            _work, _done, busy=f"Exporting .drp snapshot of '{proj_label}' from Resolve…", error_title="Snapshot .drp Failed"
-        )
+        self._run_long_op(_work, _done, busy=f"Saving a version of '{proj_label}' from Resolve…", error_title="Save Version Failed")
 
+    # Old name kept for callers/scripts
+    _action_resolve_snapshot_drp = _action_resolve_save_version
+
+    # ---- Restore (W7) ---------------------------------------------------------------------------------------
     def _action_restore_resolve_snapshot(self, version: int) -> None:
         if not self.active_project_root or not self.active_component_path or not self.active_snapshot:
             return
@@ -915,7 +1167,7 @@ class DccMixin:
             return
         drp_path = (self.active_project_root / self.active_component_path / bundle.primary_file).resolve()
         if not drp_path.is_file() or drp_path.suffix.lower() != ".drp":
-            QMessageBox.warning(self, "Restore Snapshot", f"No .drp file found in working/v{version:03d}/.")
+            QMessageBox.warning(self, "Restore", f"No .drp file found in working/v{version:03d}/.")
             return
         dlg = ResolveRestoreSnapshotDialog(
             self,
@@ -928,7 +1180,12 @@ class DccMixin:
         )
         if dlg.exec() == ResolveRestoreSnapshotDialog.DialogCode.Accepted:
             self._refresh_component_triad()
-            self.show_status_message(f"✓ Imported v{version:03d} snapshot as '{dlg.restored_project_name}' in Resolve")
+            if dlg.relinked:
+                self.show_status_message(
+                    f"✓ Rolled back to v{version:03d}: linked to '{dlg.restored_project_name}' and saved as {dlg.new_version_label}"
+                )
+            else:
+                self.show_status_message(f"✓ Opened a copy of v{version:03d} as '{dlg.restored_project_name}' in Resolve")
 
     def _action_export_from_resolve(self) -> None:
         if not self.active_project_root or not self.active_component_path:
