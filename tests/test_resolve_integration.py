@@ -24,7 +24,6 @@ from obol.gui.app import ObolMainWindow
 from obol.gui.resolve_dialogs import (
     ResolveExportPublishDialog,
     ResolveImportDialog,
-    ResolveIntegrationDialog,
     ResolveLinkedProjectsPickerDialog,
     ResolveProjectLinkDialog,
     ResolveRestoreSnapshotDialog,
@@ -617,10 +616,6 @@ class TestResolveIntegration(unittest.TestCase):
             {"project_name": "gui_dvr", "component_path": "finish"},
         )
         d_pub.close()
-
-        d_setup = ResolveIntegrationDialog(None, self.hub, self.bridge)
-        self.assertIn("Offline", d_setup.status_pill.text())
-        d_setup.close()
 
         win = ObolMainWindow(hub=self.hub, initial_project="gui_dvr", initial_component="finish")
         self.assertIn("Resolve:", win.dcc_state_text["resolve"])

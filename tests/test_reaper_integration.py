@@ -23,7 +23,6 @@ from obol.gui.app import ObolMainWindow
 from obol.gui.reaper_dialogs import (
     ReaperExportPublishDialog,
     ReaperImportDialog,
-    ReaperIntegrationDialog,
     ReaperOpenDialog,
 )
 from obol.plugins.base import TaskContext, unlock_file_writable
@@ -323,10 +322,6 @@ class TestReaperIntegration(unittest.TestCase):
         d_pub = ReaperExportPublishDialog(None, self.hub, self.ws, self.bridge, active_rpp=str(rpp_v1))
         self.assertIsNotNone(d_pub._ctx)
         d_pub.close()
-
-        d_setup = ReaperIntegrationDialog(None, self.hub, self.bridge)
-        self.assertTrue(bool(d_setup.status_pill.text()))
-        d_setup.close()
 
         win = ObolMainWindow(hub=self.hub, initial_project="gui_reaper", initial_component="audio")
         self.assertEqual(win.active_project_name, "gui_reaper")

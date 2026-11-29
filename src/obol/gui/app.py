@@ -4616,9 +4616,6 @@ class ObolMainWindow(QMainWindow):
         )
         dlg.exec()
 
-    def _action_import_files_into_reaper(self, paths: list[Path], mode: str = "new_track") -> None:
-        self._dispatch_send_to_dcc("reaper", paths, mode_id=mode)
-
     def _action_open_reaper_update_dialog(self, initial_tab: int = 1) -> None:
         active_rpp = self.reaper_bridge.get_state().active_rpp
         if not active_rpp and self.active_project_root and self.active_component_path and self.active_snapshot:
@@ -5117,14 +5114,6 @@ class ObolMainWindow(QMainWindow):
             if len(candidates) == 1:
                 return candidates[0][1]
         return None
-
-    def _action_import_files_into_filmcraft(
-        self,
-        paths: list[Path],
-        place_on_timeline: bool = False,
-    ) -> None:
-        mode = "timeline" if place_on_timeline else "project_bin"
-        self._dispatch_send_to_dcc("filmcraft", paths, mode_id=mode)
 
     def _action_import_dialog_filmcraft(self, version: Optional[int] = None) -> None:
         if not self.active_project_root or not self.active_component_path:
@@ -6008,15 +5997,6 @@ class ObolMainWindow(QMainWindow):
         dlg.exec()
         self._reports_cache = None  # integrations may have changed: re-probe on the next poll
         self.refresh_all()
-
-    def open_reaper_integration_dialog(self) -> None:
-        self.open_integrations_manager_dialog(initial_dcc="reaper")
-
-    def open_resolve_integration_dialog(self) -> None:
-        self.open_integrations_manager_dialog(initial_dcc="resolve")
-
-    def open_filmcraft_integration_dialog(self) -> None:
-        self.open_integrations_manager_dialog(initial_dcc="filmcraft")
 
     def open_template_manager_dialog(self, initial_tab: int = 0) -> None:
         dlg = TemplateManagerDialog(

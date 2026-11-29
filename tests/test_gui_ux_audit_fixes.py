@@ -37,12 +37,8 @@ from obol.gui.dialogs import (
 from obol.gui.drop_widgets import DropListWidget, DropTreeWidget
 from obol.gui.filmcraft_dialogs import FilmCraftExportPublishDialog
 from obol.gui.icons import get_icon, get_svg_path
-from obol.gui.reaper_dialogs import ReaperIntegrationDialog
-from obol.gui.resolve_dialogs import ResolveIntegrationDialog
 from obol.gui.theme import get_studio_dark_stylesheet
 from obol.plugins.filmcraft_bridge import FilmCraftBridgeClient
-from obol.plugins.reaper_bridge import ReaperBridgeClient
-from obol.plugins.resolve_bridge import ResolveBridgeClient
 
 
 class TestGuiUxAuditFixes(unittest.TestCase):
@@ -164,34 +160,18 @@ class TestGuiUxAuditFixes(unittest.TestCase):
         tpl_dlg.close()
         tpl_dlg.deleteLater()
 
-        # ReaperIntegrationDialog & ResolveIntegrationDialog uninstall confirmations
-        reap_dir = self.root / "REAPER_RES"
-        reap_dir.mkdir()
-        r_dlg = ReaperIntegrationDialog(None, self.hub, ReaperBridgeClient(self.hub))
-        r_dlg.res_dir_edit.setText(str(reap_dir))
-        with patch("obol.gui.reaper_dialogs.QMessageBox.information"):
-            r_dlg._on_install()
-        self.assertTrue((reap_dir / "Scripts" / "Obol" / "obol_bridge.lua").is_file())
-        with patch("obol.gui.reaper_dialogs.confirm_destructive_action", return_value=False) as mock_r_conf:
-            r_dlg._on_uninstall()
-            mock_r_conf.assert_called_once()
-        self.assertTrue((reap_dir / "Scripts" / "Obol" / "obol_bridge.lua").is_file())
-        r_dlg.close()
-        r_dlg.deleteLater()
+        # DCC integration uninstall asks for confirmation (IntegrationsManagerDialog replaced the per-DCC dialogs)
+        from obol.gui.integrations_dialog import IntegrationsManagerDialog
 
-        res_dir = self.root / "RESOLVE_SCRIPTS"
-        res_dir.mkdir()
-        d_dlg = ResolveIntegrationDialog(None, self.hub, ResolveBridgeClient(self.hub, allow_studio_api=False))
-        d_dlg.scripts_dir_edit.setText(str(res_dir))
-        with patch("obol.gui.resolve_dialogs.QMessageBox.information"):
-            d_dlg._on_install()
-        self.assertTrue((res_dir / "Utility" / "Obol - Load Media into Media Pool.lua").is_file())
-        with patch("obol.gui.resolve_dialogs.confirm_destructive_action", return_value=False) as mock_d_conf:
-            d_dlg._on_uninstall()
-            mock_d_conf.assert_called_once()
-        self.assertTrue((res_dir / "Utility" / "Obol - Load Media into Media Pool.lua").is_file())
-        d_dlg.close()
-        d_dlg.deleteLater()
+        int_dlg = IntegrationsManagerDialog(None, self.hub, initial_dcc="reaper", allow_resolve_studio_api=False)
+        with patch("obol.gui.integrations_dialog.confirm_destructive_action", return_value=False) as mock_conf, patch.object(
+            int_dlg.manager, "uninstall"
+        ) as mock_uninstall:
+            int_dlg._on_uninstall_current()
+        mock_conf.assert_called_once()
+        mock_uninstall.assert_not_called()
+        int_dlg.close()
+        int_dlg.deleteLater()
         self.app.processEvents()
 
     def test_unsaved_metadata_guard_when_autosave_off(self) -> None:
