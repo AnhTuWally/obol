@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QResizeEvent, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -112,6 +112,8 @@ class DCCMediaManagerWidget(QWidget):
         self._inline_thumb_items: dict[str, list[QTableWidgetItem]] = {}
         self._quick_look_dlg: Optional[Any] = None
         self._owns_thumb_service = False
+        self._user_preview_override: Optional[bool] = None
+        self._syncing_preview_auto: bool = False
 
         svc = getattr(parent, "thumbnail_service", None) if parent is not None else None
         if svc is None and parent is not None:
@@ -125,7 +127,7 @@ class DCCMediaManagerWidget(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(6)
 
         # Filter & Scan Row
         filter_row = QHBoxLayout()
@@ -180,7 +182,7 @@ class DCCMediaManagerWidget(QWidget):
 
         # Content splitter: Left = Loaded Media Table, Right = Live Preview Pane
         self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        self.content_splitter.setHandleWidth(6)
+        self.content_splitter.setHandleWidth(4)
 
         self.media_table = QTableWidget(0, 8)
         self.media_table.setAlternatingRowColors(True)
@@ -210,10 +212,10 @@ class DCCMediaManagerWidget(QWidget):
 
         self.preview_pane = QFrame(self.content_splitter)
         self.preview_pane.setObjectName("PanelCard")
-        self.preview_pane.setMinimumWidth(240)
-        self.preview_pane.setMaximumWidth(380)
+        self.preview_pane.setMinimumWidth(220)
+        self.preview_pane.setMaximumWidth(360)
         pv_lay = QVBoxLayout(self.preview_pane)
-        pv_lay.setContentsMargins(10, 10, 10, 10)
+        pv_lay.setContentsMargins(8, 8, 8, 8)
         pv_lay.setSpacing(6)
 
         pv_hdr = QHBoxLayout()
@@ -279,7 +281,7 @@ class DCCMediaManagerWidget(QWidget):
         self.content_splitter.addWidget(self.preview_pane)
         self.content_splitter.setStretchFactor(0, 1)
         self.content_splitter.setStretchFactor(1, 0)
-        self.content_splitter.setSizes([740, 300])
+        self.content_splitter.setSizes([560, 260])
         layout.addWidget(self.content_splitter, 1)
 
         # REAPER-specific live options
@@ -873,11 +875,24 @@ class DCCMediaManagerWidget(QWidget):
             self._request_row_thumbnail(r)
 
     def _on_preview_pane_toggled(self, checked: bool) -> None:
+        if not self._syncing_preview_auto:
+            self._user_preview_override = bool(checked)
         self.preview_pane.setVisible(bool(checked))
         if not checked:
             self.preview_card.stop_playback()
         else:
             self._sync_preview_pane()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 (Qt override)
+        super().resizeEvent(event)
+        if self._user_preview_override is None:
+            want_preview = self.width() >= 680
+            if self.preview_pane_check.isChecked() != want_preview:
+                self._syncing_preview_auto = True
+                try:
+                    self.preview_pane_check.setChecked(want_preview)
+                finally:
+                    self._syncing_preview_auto = False
 
     def _on_inline_thumb_ready(self, req_key: str, pix: object, _meta: object) -> None:
         items = self._inline_thumb_items.pop(req_key, [])
@@ -1045,12 +1060,13 @@ class DCCMediaManagerDialog(QDialog):
         self._initial_target_file = target_file
 
         self.setWindowTitle("Obol — DCC Media Manager")
-        self.resize(1160, 640)
+        self.resize(860, 540)
+        self.setMinimumSize(540, 400)
         apply_studio_dark_theme(self)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(6)
 
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)

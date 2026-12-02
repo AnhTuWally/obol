@@ -76,12 +76,12 @@ QFrame#TopBar {{
 QFrame#PanelCard {{
     background-color: {BG_CARD};
     border: 1px solid {BORDER_DEFAULT};
-    border-radius: 8px;
+    border-radius: 6px;
 }}
 QFrame#WorkspaceCard {{
     background-color: {BG_WORKSPACE};
     border: 1px solid {BORDER_DEFAULT};
-    border-radius: 8px;
+    border-radius: 6px;
 }}
 QFrame#ComponentHeader {{
     background-color: transparent;
@@ -161,7 +161,7 @@ QPushButton {{
     color: {TEXT_PRIMARY};
     border: 1px solid {BORDER_CONTROL};
     border-radius: 5px;
-    padding: 5px 11px;
+    padding: 3px 8px;
 }}
 QPushButton:hover {{
     border-color: {BORDER_HOVER};
@@ -174,12 +174,53 @@ QPushButton:focus {{
     border: 1px solid {BORDER_FOCUS};
     outline: none;
 }}
+QToolButton {{
+    background-color: {BG_BUTTON};
+    color: {TEXT_PRIMARY};
+    border: 1px solid {BORDER_CONTROL};
+    border-radius: 5px;
+    padding: 3px 8px;
+}}
+QToolButton:hover {{
+    border-color: {BORDER_HOVER};
+    background-color: {BG_BUTTON_HOVER};
+}}
+QToolButton:pressed {{
+    background-color: #18181f;
+}}
+QToolButton:focus {{
+    border: 1px solid {BORDER_FOCUS};
+    outline: none;
+}}
+QToolButton:disabled {{
+    background-color: #141418;
+    color: {TEXT_DISABLED};
+    border-color: #202028;
+}}
+QToolButton[popupMode="1"] {{
+    padding-right: 18px;
+}}
+QToolButton::menu-button {{
+    border: none;
+    border-left: 1px solid {BORDER_CONTROL};
+    width: 16px;
+    border-top-right-radius: 4px;
+    border-bottom-right-radius: 4px;
+}}
+QToolButton::menu-button:hover {{
+    background-color: {BG_BUTTON_HOVER};
+}}
+QToolButton::menu-arrow {{
+    image: url("{down_chevron}");
+    width: 9px;
+    height: 9px;
+}}
 QPushButton#GhostButton {{
     background-color: transparent;
     color: {TEXT_SECONDARY};
     border: 1px solid transparent;
     border-radius: 5px;
-    padding: 4px 9px;
+    padding: 2px 6px;
 }}
 QPushButton#GhostButton:hover {{
     background-color: {BG_BUTTON};
@@ -196,7 +237,7 @@ QPushButton#PrimaryButton {{
     border: 1px solid {ACCENT_BORDER};
     border-radius: 5px;
     font-weight: 600;
-    padding: 5px 12px;
+    padding: 3px 10px;
 }}
 QPushButton#PrimaryButton:hover {{
     background-color: {ACCENT_HOVER};
@@ -206,27 +247,33 @@ QPushButton#PrimaryButton:focus {{
     border: 1px solid {ACCENT_LIGHT};
     outline: none;
 }}
-QPushButton#AccentOutlineButton {{
+QPushButton#AccentOutlineButton, QToolButton#AccentOutlineButton {{
     background-color: #172554;
     color: #dbeafe;
     border: 1px solid {ACCENT_BORDER};
     border-radius: 5px;
     font-weight: 600;
-    padding: 5px 12px;
+    padding: 3px 10px;
 }}
-QPushButton#AccentOutlineButton:hover {{
+QToolButton#AccentOutlineButton[popupMode="1"] {{
+    padding-right: 18px;
+}}
+QToolButton#AccentOutlineButton::menu-button {{
+    border-left: 1px solid {ACCENT_BORDER};
+}}
+QPushButton#AccentOutlineButton:hover, QToolButton#AccentOutlineButton:hover {{
     background-color: {BG_SELECTED};
     border-color: {BORDER_FOCUS};
     color: #ffffff;
 }}
-QPushButton#AccentOutlineButton:pressed {{
+QPushButton#AccentOutlineButton:pressed, QToolButton#AccentOutlineButton:pressed {{
     background-color: #1e3a8a;
 }}
-QPushButton#AccentOutlineButton:focus {{
+QPushButton#AccentOutlineButton:focus, QToolButton#AccentOutlineButton:focus {{
     border: 1px solid {ACCENT_LIGHT};
     outline: none;
 }}
-QPushButton#AccentOutlineButton:disabled {{
+QPushButton#AccentOutlineButton:disabled, QToolButton#AccentOutlineButton:disabled {{
     background-color: #141418;
     color: {TEXT_DISABLED};
     border-color: #202028;
@@ -251,7 +298,12 @@ QPushButton#SubtleToolButton, QToolButton#SubtleToolButton {{
     color: {TEXT_SECONDARY};
     border: 1px solid {BORDER_CONTROL};
     border-radius: 5px;
-    padding: 4px 10px;
+    padding: 3px 7px;
+}}
+QPushButton#SubtleToolButton:checked {{
+    background-color: {BG_SELECTED};
+    color: #ffffff;
+    border-color: {ACCENT_BORDER};
 }}
 QPushButton#SubtleToolButton:hover, QToolButton#SubtleToolButton:hover {{
     background-color: #252530;
@@ -308,7 +360,7 @@ QLineEdit, QComboBox, QTextEdit, QPlainTextEdit, QSpinBox, QDoubleSpinBox {{
     color: {TEXT_PRIMARY};
     border: 1px solid #2a2a34;
     border-radius: 5px;
-    padding: 4px 8px;
+    padding: 3px 6px;
     selection-background-color: {ACCENT};
     selection-color: #ffffff;
 }}
@@ -329,7 +381,7 @@ QLineEdit#FilterInput {{
     background-color: {BG_INPUT};
     border: 1px solid {BORDER_DEFAULT};
     border-radius: 5px;
-    padding: 4px 8px;
+    padding: 3px 6px;
 }}
 QLineEdit#FilterInput:focus {{
     border-color: {BORDER_FOCUS};
@@ -358,7 +410,7 @@ QHeaderView::section {{
     color: {TEXT_MUTED};
     font-weight: 600;
     font-size: 11px;
-    padding: 5px 8px;
+    padding: 3px 6px;
     border: none;
     border-right: 1px solid {BORDER_SUBTLE};
     border-bottom: 1px solid {BORDER_DEFAULT};
@@ -379,7 +431,7 @@ QTreeWidget[dragActive="true"], QListWidget[dragActive="true"], QTableWidget[dra
     border: 2px dashed {ACCENT_BORDER};
 }}
 QTreeWidget::item, QListWidget::item {{
-    padding: 5px 6px;
+    padding: 3px 5px;
     border-radius: 4px;
 }}
 QTreeWidget::item:hover, QListWidget::item:hover {{
@@ -390,7 +442,7 @@ QTreeWidget::item:selected, QListWidget::item:selected {{
     color: #ffffff;
 }}
 QTableWidget::item {{
-    padding: 4px 6px;
+    padding: 3px 5px;
 }}
 QTableWidget::item:selected {{
     background-color: {BG_SELECTED};
@@ -419,7 +471,7 @@ QTabBar::tab {{
     color: {TEXT_MUTED};
     border: none;
     border-bottom: 2px solid transparent;
-    padding: 7px 14px;
+    padding: 5px 10px;
     margin-right: 4px;
 }}
 QTabBar::tab:hover {{
@@ -437,8 +489,8 @@ QTabBar::tab:focus {{
 }}
 QSplitter::handle {{
     background-color: #1c1c24;
-    width: 6px;
-    height: 6px;
+    width: 4px;
+    height: 4px;
 }}
 QSplitter::handle:hover {{
     background-color: {ACCENT_BORDER};
@@ -714,7 +766,7 @@ QPushButton#DangerButton {{
     color: {ERROR_TEXT};
     border: 1px solid {ERROR_BORDER};
     border-radius: 6px;
-    padding: 5px 11px;
+    padding: 3px 10px;
     font-weight: 600;
 }}
 QPushButton#DangerButton:hover {{

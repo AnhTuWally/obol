@@ -654,7 +654,7 @@ class TestDCCMediaManager(unittest.TestCase):
         ):
             win._refresh_dcc_target_ui()
             self.assertTrue(win.dcc_media_btn.isEnabled())
-            self.assertEqual(win.dcc_media_btn.text(), "Media (Resolve)…")
+            self.assertEqual(win.dcc_media_btn.text(), "Loaded (Resolve)…")
         win.close()
         win.deleteLater()
 

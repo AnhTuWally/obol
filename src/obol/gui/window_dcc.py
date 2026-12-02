@@ -142,6 +142,9 @@ class DccMixin:
         browser = getattr(self, "_send_browser", None)
         if browser is not None:
             browser.on_targets_changed(self._cached_dcc_targets)
+        hub_dlg = getattr(self, "_dcc_hub", None)
+        if hub_dlg is not None and hub_dlg is not browser:
+            hub_dlg.on_targets_changed(self._cached_dcc_targets)
 
     def _choose_dcc_option(self, title: str, prompt: str, labels: list[str]) -> Optional[int]:
         chosen, ok = QInputDialog.getItem(self, title, prompt, labels, 0, False)
@@ -314,8 +317,9 @@ class DccMixin:
             self.dcc_mode_combo.setEnabled(False)
         self.dcc_mode_combo.blockSignals(False)
 
-        # Update Send button
+        # Update Send button & Mode combo visibility
         tab_idx = self.triad_tabs.currentIndex()
+        self.dcc_mode_combo.setVisible(tab_idx != 0)
         paths = self._selected_sendable_paths()
         has_files = bool(paths)
         can_send = bool(self.active_snapshot is not None and has_files and active is not None)
@@ -363,7 +367,7 @@ class DccMixin:
                 "Open a live DCC or pick a DCC in the dropdown to send Repo/Published media (Ctrl+D)"
             )
 
-        # Update Media Manager & Export buttons
+        # Update Loaded Media & Export buttons
         export_key = self._resolve_export_dcc_key(active)
         label_map = {"reaper": "REAPER", "resolve": "Resolve", "filmcraft": "FilmCraft"}
         if hasattr(self, "dcc_media_btn"):
@@ -371,12 +375,12 @@ class DccMixin:
             self.dcc_media_btn.setIcon(get_icon("layers", TEXT_SECONDARY, ICON_SM))
             if export_key:
                 media_label = label_map.get(export_key) or (active.target.display_name if active else export_key.title())
-                self.dcc_media_btn.setText(f"Media ({media_label})…")
+                self.dcc_media_btn.setText(f"Loaded ({media_label})…")
                 self.dcc_media_btn.setToolTip(
                     f"Inspect loaded media in {media_label}, check for updates, and version up or down (Ctrl+M)"
                 )
             else:
-                self.dcc_media_btn.setText("Media…")
+                self.dcc_media_btn.setText("Loaded Media…")
                 self.dcc_media_btn.setToolTip(
                     "Inspect loaded media in a DCC, check for updates, and version up or down (Ctrl+M)"
                 )
@@ -452,21 +456,29 @@ class DccMixin:
         mode_id = str(self.dcc_mode_combo.currentData() or active.default_mode.id)
         self._dispatch_send_to_dcc(active.target.key, paths, mode_id=mode_id)
 
+    def _get_or_create_dcc_hub(self) -> Any:
+        from obol.gui.dcc_hub_dialog import DCCHubDialog
+
+        dlg = getattr(self, "_dcc_hub", None)
+        if dlg is None:
+            dlg = DCCHubDialog(self)
+            self._dcc_hub = dlg
+            self._send_browser = dlg
+        return dlg
+
     def _action_open_dcc_send_browser(self) -> None:
-        """Opens (or raises) the project-wide Send to DCC browser (Ctrl+Shift+D)."""
+        """Opens (or raises) the unified DCC Hub on the Browse & Send tab (Ctrl+Shift+D)."""
         if self.active_project_root is None:
             self.show_status_message("Open a project to browse media to send")
             return
-        dlg = getattr(self, "_send_browser", None)
-        if dlg is None:
-            dlg = DCCSendBrowserDialog(self)
-            self._send_browser = dlg
-        dlg.open_and_focus()
+        dlg = self._get_or_create_dcc_hub()
+        dlg.open_tab(0)
 
     def _notify_send_browser_dirty(self) -> None:
-        dlg = getattr(self, "_send_browser", None)
-        if dlg is not None:
-            dlg.mark_dirty()
+        for attr in ("_dcc_hub", "_send_browser"):
+            dlg = getattr(self, attr, None)
+            if dlg is not None:
+                dlg.mark_dirty()
 
     def _action_export_from_active_dcc(self) -> None:
         if not self.active_project_root or not self.active_component_path:
@@ -508,18 +520,8 @@ class DccMixin:
         elif dcc_key == "filmcraft" and not self.filmcraft_bridge.is_live_bridge_listening(timeout_s=0.05):
             target_file = self._active_working_fcproj(fallback_any_component=True)
 
-        dlg = DCCMediaManagerDialog(
-            self,
-            self.hub,
-            self.workspace,
-            self.media_registry,
-            initial_dcc=dcc_key,
-            project_root=self.active_project_root,
-            project_name=self.active_project_name,
-            component_path=self.active_component_path,
-            target_file=target_file,
-        )
-        dlg.exec()
+        dlg = self._get_or_create_dcc_hub()
+        dlg.open_tab(1, initial_dcc=dcc_key, target_file=target_file)
 
     def _action_open_reaper_update_dialog(self, initial_tab: int = 1) -> None:
         active_rpp = self.reaper_bridge.get_state().active_rpp

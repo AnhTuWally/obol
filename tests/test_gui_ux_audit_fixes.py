@@ -59,7 +59,7 @@ class TestGuiUxAuditFixes(unittest.TestCase):
     def test_tokens_icons_components_and_theme(self) -> None:
         self.assertEqual(tokens.TEXT_MUTED, "#9ca3af")
         self.assertEqual(tokens.TEXT_DISABLED, "#71717a")
-        self.assertEqual(tokens.ICON_BTN_SIZE, 28)
+        self.assertEqual(tokens.ICON_BTN_SIZE, 24)
 
         # Filled more_horiz SVG + size-aware SVG generation
         more_svg = Path(get_svg_path("more_horiz", tokens.TEXT_SECONDARY, size=20)).read_text(encoding="utf-8")

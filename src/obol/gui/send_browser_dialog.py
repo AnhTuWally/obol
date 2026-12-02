@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QSize, Qt, QUrl
-from PySide6.QtGui import QColor, QDrag, QFont, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QDrag, QFont, QIcon, QKeySequence, QPixmap, QResizeEvent, QShortcut
 from shiboken6 import isValid as qt_is_valid
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTreeWidget,
     QTreeWidgetItem,
@@ -258,7 +259,7 @@ _KIND_ICON = {"audio": "audio_waveform", "video": "film", "image": "image", "oth
 class _SendTree(QTreeWidget):
     """Tree whose selection can be dragged out as local file URLs (into a DCC or Explorer)."""
 
-    def __init__(self, owner: "DCCSendBrowserDialog") -> None:
+    def __init__(self, owner: Any) -> None:
         super().__init__(owner)
         self._owner = owner
         self.setDragEnabled(True)
@@ -275,30 +276,32 @@ class _SendTree(QTreeWidget):
         drag.exec(Qt.DropAction.CopyAction)
 
 
-class DCCSendBrowserDialog(QDialog):
-    """Non-modal, project-wide browser of sendable media with a one-click Send to the target DCC.
-
-    `host` is the main window (`ObolMainWindow`); the dialog uses its workspace, send registry, pinned target and
-    `_dispatch_send_to_dcc`, so the bar and this window always agree on the target DCC.
-    """
+class DCCSendBrowserWidget(QWidget):
+    """Reusable project-wide browser of sendable media with a one-click Send to the target DCC."""
 
     _STALE_AFTER_S = 30.0
 
-    def __init__(self, host: Any) -> None:
-        super().__init__(host)
+    def __init__(
+        self,
+        host: Any,
+        parent: Optional[QWidget] = None,
+        *,
+        show_target_row: bool = True,
+        show_close_button: bool = False,
+        close_callback: Optional[Any] = None,
+        margins: tuple[int, int, int, int] = (8, 8, 8, 8),
+    ) -> None:
+        super().__init__(parent)
         self.host = host
-        self.setWindowTitle("Obol — Send to DCC")
-        self.setWindowFlag(Qt.WindowType.Window, True)
-        self.setModal(False)
-        self.resize(1080, 640)
-        apply_studio_dark_theme(self)
-
+        self._show_target_row = show_target_row
         self._rows: list[dict[str, Any]] = []
         self._rows_project: Optional[Path] = None
         self._loaded_ts = 0.0
         self._dirty = True
         self._loading = False
         self._last_target_key = ""
+        self._user_preview_override: Optional[bool] = None
+        self._syncing_preview_auto: bool = False
         self._owns_thumb_service = False
         self._thumbnail_service = getattr(host, "thumbnail_service", None)
         if self._thumbnail_service is None and getattr(host, "hub", None) is not None:
@@ -310,30 +313,35 @@ class DCCSendBrowserDialog(QDialog):
             self._thumbnail_service.previewReady.connect(self._on_inline_thumb_ready)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 14, 14, 14)
-        layout.setSpacing(10)
+        layout.setContentsMargins(*margins)
+        layout.setSpacing(6)
 
-        # Target row
-        target_row = QHBoxLayout()
-        target_row.setSpacing(8)
-        target_row.addWidget(QLabel("Send to:"))
-        self.target_combo = QComboBox()
-        self.target_combo.setMinimumWidth(220)
-        self.target_combo.setToolTip("Auto follows the live DCC; pick one to pin it (shared with the DCC bar)")
-        target_row.addWidget(self.target_combo, 1)
-        target_row.addWidget(QLabel("Mode:"))
+        # Target row (shown in standalone dialog; hidden when hosted in DCCHubDialog with a shared header)
+        self.target_combo: Optional[QComboBox] = None
+        self.status_pill: Optional[QLabel] = None
         self.mode_combo = QComboBox()
-        self.mode_combo.setMinimumWidth(170)
+        self.mode_combo.setMinimumWidth(145)
         self.mode_combo.setToolTip("How media is placed in the DCC")
-        target_row.addWidget(self.mode_combo, 1)
-        self.status_pill = QLabel("No live DCC")
-        self.status_pill.setObjectName("StatusPillLocal")
-        target_row.addWidget(self.status_pill)
-        layout.addLayout(target_row)
+
+        if show_target_row:
+            target_row = QHBoxLayout()
+            target_row.setSpacing(6)
+            target_row.addWidget(QLabel("Send to:"))
+            self.target_combo = QComboBox()
+            self.target_combo.setMinimumWidth(190)
+            self.target_combo.setToolTip("Auto follows the live DCC; pick one to pin it (shared with the DCC bar)")
+            target_row.addWidget(self.target_combo, 1)
+            target_row.addWidget(QLabel("Mode:"))
+            target_row.addWidget(self.mode_combo, 1)
+            self.status_pill = QLabel("No live DCC")
+            self.status_pill.setObjectName("StatusPillLocal")
+            target_row.addWidget(self.status_pill)
+            layout.addLayout(target_row)
+            install_no_wheel_guard(self.target_combo)
 
         # Filter row
         filter_row = QHBoxLayout()
-        filter_row.setSpacing(8)
+        filter_row.setSpacing(6)
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText("Search component, asset, file, note…  (Ctrl+F)")
         self.search_edit.setClearButtonEnabled(True)
@@ -346,7 +354,7 @@ class DCCSendBrowserDialog(QDialog):
         filter_row.addWidget(self.scope_combo)
         self.type_combo = QComboBox()
         self.type_combo.addItem("All file types", "")
-        self.type_combo.setMinimumContentsLength(10)
+        self.type_combo.setMinimumContentsLength(9)
         filter_row.addWidget(self.type_combo)
         self.latest_only_check = QCheckBox("Latest only")
         self.latest_only_check.setChecked(True)
@@ -363,16 +371,16 @@ class DCCSendBrowserDialog(QDialog):
         self.preview_pane_check.setToolTip("Show live side preview pane")
         filter_row.addWidget(self.preview_pane_check)
         layout.addLayout(filter_row)
-        install_no_wheel_guard(self.target_combo, self.mode_combo, self.scope_combo, self.type_combo)
+        install_no_wheel_guard(self.mode_combo, self.scope_combo, self.type_combo)
 
         # Content splitter: Left = Media Tree, Right = Live Preview Pane
         self.content_splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        self.content_splitter.setHandleWidth(6)
+        self.content_splitter.setHandleWidth(4)
 
         tree_container = QWidget(self.content_splitter)
         tree_lay = QVBoxLayout(tree_container)
         tree_lay.setContentsMargins(0, 0, 0, 0)
-        tree_lay.setSpacing(6)
+        tree_lay.setSpacing(4)
 
         self.tree = _SendTree(self)
         self.tree.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -385,7 +393,7 @@ class DCCSendBrowserDialog(QDialog):
         hdr.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         hdr.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
-        self.tree.setColumnWidth(3, 200)
+        self.tree.setColumnWidth(3, 180)
         tree_lay.addWidget(self.tree, 1)
 
         self.empty_label = QLabel("")
@@ -396,11 +404,11 @@ class DCCSendBrowserDialog(QDialog):
 
         self.preview_pane = QFrame(self.content_splitter)
         self.preview_pane.setObjectName("PanelCard")
-        self.preview_pane.setMinimumWidth(260)
-        self.preview_pane.setMaximumWidth(420)
+        self.preview_pane.setMinimumWidth(220)
+        self.preview_pane.setMaximumWidth(360)
         pv_lay = QVBoxLayout(self.preview_pane)
-        pv_lay.setContentsMargins(12, 12, 12, 12)
-        pv_lay.setSpacing(8)
+        pv_lay.setContentsMargins(8, 8, 8, 8)
+        pv_lay.setSpacing(6)
 
         pv_hdr = QHBoxLayout()
         pv_hdr.setSpacing(6)
@@ -467,15 +475,16 @@ class DCCSendBrowserDialog(QDialog):
         self.content_splitter.addWidget(self.preview_pane)
         self.content_splitter.setStretchFactor(0, 1)
         self.content_splitter.setStretchFactor(1, 0)
-        self.content_splitter.setSizes([700, 340])
+        self.content_splitter.setSizes([540, 280])
         layout.addWidget(self.content_splitter, 1)
 
         self.banner = InlineStatusBanner(self)
         layout.addWidget(self.banner)
 
-        # Footer
+        # Footer / Action row
         self.selection_label = QLabel("Nothing selected")
         self.selection_label.setStyleSheet(f"color: {TEXT_SUBTLE};")
+        self.selection_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.setIcon(get_icon("refresh", TEXT_SECONDARY, ICON_SM))
         self.refresh_btn.setIconSize(QSize(ICON_SM, ICON_SM))
@@ -485,13 +494,24 @@ class DCCSendBrowserDialog(QDialog):
         self.send_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         self.send_btn.setDefault(False)
         self.send_btn.setAutoDefault(False)
-        close_btn = QPushButton("Close")
-        close_btn.setAutoDefault(False)
-        close_btn.clicked.connect(self.close)
+
+        left_widgets: list[QWidget] = [self.refresh_btn, self.selection_label]
+        if not show_target_row:
+            mode_lbl = QLabel("Mode:")
+            mode_lbl.setObjectName("MutedText")
+            left_widgets.extend([mode_lbl, self.mode_combo])
+
+        close_btn: Optional[QPushButton] = None
+        if show_close_button:
+            close_btn = QPushButton("Close")
+            close_btn.setAutoDefault(False)
+            if close_callback is not None:
+                close_btn.clicked.connect(close_callback)
+
         layout.addWidget(
             DialogFooter(
                 self,
-                left_widgets=[self.refresh_btn, self.selection_label],
+                left_widgets=left_widgets,
                 cancel_button=close_btn,
                 primary_button=self.send_btn,
             )
@@ -508,7 +528,8 @@ class DCCSendBrowserDialog(QDialog):
         self.tree.currentItemChanged.connect(lambda _c, _p: self._sync_preview_pane())
         self.tree.customContextMenuRequested.connect(self._ctx_tree)
         self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
-        self.target_combo.currentIndexChanged.connect(self._on_target_changed)
+        if self.target_combo is not None:
+            self.target_combo.currentIndexChanged.connect(self._on_target_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.refresh_btn.clicked.connect(lambda: self.reload(refresh_targets=True))
         self.send_btn.clicked.connect(self.send_selected)
@@ -520,38 +541,47 @@ class DCCSendBrowserDialog(QDialog):
         sc_ql = QShortcut(QKeySequence(Qt.Key.Key_Space), self.tree, activated=self._action_quick_look)
         sc_ql.setContext(Qt.ShortcutContext.WidgetShortcut)
 
-        remember_dialog_fields(
-            self,
-            "dcc_send_browser",
-            {"scope": self.scope_combo, "latest_only": self.latest_only_check, "preview_pane": self.preview_pane_check},
-            save_on_close=True,
-        )
         self._on_preview_pane_toggled(self.preview_pane_check.isChecked())
 
-    # ---- public API used by the main window ------------------------------------------------------------------
+    # ---- public API used by the main window & hub -----------------------------------------------------------
 
-    def open_and_focus(self) -> None:
-        """Shows/raises the window, rescanning first if the project changed or data is stale."""
+    def prepare_for_show(self) -> None:
         if self._needs_reload():
             self.reload(refresh_targets=True)
         else:
             self._rebuild_tree()
             self.refresh_targets()
-        self.show()
-        self.raise_()
-        self.activateWindow()
-        self._focus_search()
 
     def mark_dirty(self) -> None:
-        """Cheap notification that project data may have changed; rescans on next activation/open."""
         self._dirty = True
-        if self.isVisible() and self.isActiveWindow():
+        if self.isVisible() and self.window().isActiveWindow():
             self.reload()
 
     def on_targets_changed(self, cached: Any) -> None:
-        """Receives the main window's background DCC poll result `(active, live, offline)`."""
         if self.isVisible():
             self._apply_targets(cached)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 (Qt override)
+        super().resizeEvent(event)
+        if self._user_preview_override is None:
+            want_preview = self.width() >= 680
+            if self.preview_pane_check.isChecked() != want_preview:
+                self._syncing_preview_auto = True
+                try:
+                    self.preview_pane_check.setChecked(want_preview)
+                finally:
+                    self._syncing_preview_auto = False
+
+    def shutdown_preview(self) -> None:
+        if self.preview_card is not None:
+            self.preview_card.stop_playback()
+        if self._quick_look_dlg is not None:
+            try:
+                self._quick_look_dlg.close()
+            except Exception:
+                pass
+        if self._owns_thumb_service and self._thumbnail_service is not None:
+            self._thumbnail_service.shutdown()
 
     # ---- data ------------------------------------------------------------------------------------------------
 
@@ -851,6 +881,8 @@ class DCCSendBrowserDialog(QDialog):
         self._rebuild_tree()
 
     def _on_preview_pane_toggled(self, checked: bool) -> None:
+        if not self._syncing_preview_auto:
+            self._user_preview_override = bool(checked)
         self.preview_pane.setVisible(bool(checked))
         if not checked:
             if self.preview_card is not None:
@@ -1106,17 +1138,23 @@ class DCCSendBrowserDialog(QDialog):
         entries: list[tuple[str, str]] = [(auto_lbl, "")]
         entries += [(f"{rt.target.display_name} ● ({rt.status.mode_badge})", rt.target.key) for rt in live_targets]
         entries += [(f"{rt.target.display_name} ({rt.status.mode_badge})", rt.target.key) for rt in offline_targets]
-        popup_open = self.target_combo.view().isVisible() or self.mode_combo.view().isVisible()
-        current = [(self.target_combo.itemText(i), str(self.target_combo.itemData(i) or "")) for i in range(self.target_combo.count())]
-        if entries != current and not popup_open:
-            pinned = self.host.hub.config.pinned_dcc_target.strip()
-            self.target_combo.blockSignals(True)
-            self.target_combo.clear()
-            for lbl, key in entries:
-                self.target_combo.addItem(lbl, key)
-            idx = self.target_combo.findData(pinned) if pinned else 0
-            self.target_combo.setCurrentIndex(idx if idx >= 0 else 0)
-            self.target_combo.blockSignals(False)
+        popup_open = self.mode_combo.view().isVisible() or (
+            self.target_combo is not None and self.target_combo.view().isVisible()
+        )
+        if self.target_combo is not None:
+            current = [
+                (self.target_combo.itemText(i), str(self.target_combo.itemData(i) or ""))
+                for i in range(self.target_combo.count())
+            ]
+            if entries != current and not popup_open:
+                pinned = self.host.hub.config.pinned_dcc_target.strip()
+                self.target_combo.blockSignals(True)
+                self.target_combo.clear()
+                for lbl, key in entries:
+                    self.target_combo.addItem(lbl, key)
+                idx = self.target_combo.findData(pinned) if pinned else 0
+                self.target_combo.setCurrentIndex(idx if idx >= 0 else 0)
+                self.target_combo.blockSignals(False)
 
         key = active.target.key if active is not None else ""
         if key != self._last_target_key and not popup_open:
@@ -1134,19 +1172,22 @@ class DCCSendBrowserDialog(QDialog):
                 self.mode_combo.setEnabled(False)
             self.mode_combo.blockSignals(False)
 
-        if active is not None and active.status.live:
-            self.status_pill.setText(f"{active.target.display_name} Live ●")
-            self.status_pill.setObjectName("StatusPillOnline")
-        elif active is not None:
-            self.status_pill.setText(f"{active.target.display_name} ({active.status.mode_badge})")
-            self.status_pill.setObjectName("StatusPillLocal")
-        else:
-            self.status_pill.setText("No live DCC")
-            self.status_pill.setObjectName("StatusPillOffline")
-        repolish(self.status_pill)
+        if self.status_pill is not None:
+            if active is not None and active.status.live:
+                self.status_pill.setText(f"{active.target.display_name} Live ●")
+                self.status_pill.setObjectName("StatusPillOnline")
+            elif active is not None:
+                self.status_pill.setText(f"{active.target.display_name} ({active.status.mode_badge})")
+                self.status_pill.setObjectName("StatusPillLocal")
+            else:
+                self.status_pill.setText("No live DCC")
+                self.status_pill.setObjectName("StatusPillOffline")
+            repolish(self.status_pill)
         self._update_send_button()
 
     def _on_target_changed(self, _idx: int) -> None:
+        if self.target_combo is None:
+            return
         key = str(self.target_combo.currentData() or "")
         self.host._set_pinned_dcc_target(key, refresh_bridges=True)
         self._apply_targets(self.host._cached_dcc_targets)
@@ -1266,13 +1307,78 @@ class DCCSendBrowserDialog(QDialog):
         super().hideEvent(event)  # type: ignore[arg-type]
 
     def closeEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
-        if self.preview_card is not None:
-            self.preview_card.stop_playback()
-        if self._quick_look_dlg is not None:
-            try:
-                self._quick_look_dlg.close()
-            except Exception:
-                pass
-        if self._owns_thumb_service and self._thumbnail_service is not None:
-            self._thumbnail_service.shutdown()
+        self.shutdown_preview()
+        super().closeEvent(event)  # type: ignore[arg-type]
+
+
+class DCCSendBrowserDialog(QDialog):
+    """Non-modal, project-wide browser of sendable media with a one-click Send to the target DCC."""
+
+    def __init__(self, host: Any) -> None:
+        super().__init__(host)
+        self.host = host
+        self.setWindowTitle("Obol — Send to DCC")
+        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setModal(False)
+        self.resize(860, 540)
+        self.setMinimumSize(540, 400)
+        apply_studio_dark_theme(self)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.browser_widget = DCCSendBrowserWidget(
+            host,
+            parent=self,
+            show_target_row=True,
+            show_close_button=True,
+            close_callback=self.close,
+            margins=(10, 10, 10, 10),
+        )
+        layout.addWidget(self.browser_widget, 1)
+
+        remember_dialog_fields(
+            self,
+            "dcc_send_browser",
+            {
+                "scope": self.browser_widget.scope_combo,
+                "latest_only": self.browser_widget.latest_only_check,
+                "preview_pane": self.browser_widget.preview_pane_check,
+            },
+            save_on_close=True,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.browser_widget, name)
+
+    def open_and_focus(self) -> None:
+        """Shows/raises the window, rescanning first if the project changed or data is stale."""
+        self.browser_widget.prepare_for_show()
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.browser_widget._focus_search()
+
+    def mark_dirty(self) -> None:
+        self.browser_widget.mark_dirty()
+
+    def on_targets_changed(self, cached: Any) -> None:
+        if self.isVisible():
+            self.browser_widget.on_targets_changed(cached)
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802 (Qt override)
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow() and self.isVisible():
+            if self.browser_widget._needs_reload():
+                self.browser_widget.reload()
+            else:
+                self.browser_widget._rebuild_tree_if_current_changed()
+
+    def hideEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        if self.browser_widget.preview_card is not None:
+            self.browser_widget.preview_card.stop_playback()
+        super().hideEvent(event)  # type: ignore[arg-type]
+
+    def closeEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        self.browser_widget.shutdown_preview()
         super().closeEvent(event)  # type: ignore[arg-type]

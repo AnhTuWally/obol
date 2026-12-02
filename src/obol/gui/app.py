@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QSettings, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QFont, QIcon, QKeySequence, QPixmap, QResizeEvent, QShortcut
 from shiboken6 import isValid as qt_is_valid
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QBoxLayout,
     QComboBox,
     QCompleter,
     QFileDialog,
@@ -197,8 +198,14 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self._meta_autosave_timer.timeout.connect(self._on_autosave_timer_fired)
 
         self.setWindowTitle("Obol")
-        self.resize(1240, 760)
+        self.resize(960, 640)
+        self.setMinimumSize(540, 440)
         apply_studio_dark_theme(self)
+
+        self._user_components_override: Optional[bool] = None
+        self._user_inspector_override: Optional[bool] = None
+        self._responsive_mode: str = ""
+        self._dcc_bar_two_row: Optional[bool] = None
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -210,29 +217,29 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         top_bar = QFrame()
         top_bar.setObjectName("TopBar")
         top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(14, 7, 14, 7)
-        top_layout.setSpacing(8)
+        top_layout.setContentsMargins(8, 4, 8, 4)
+        top_layout.setSpacing(5)
 
         logo_path = Path(__file__).parent / "assets" / "obol_icon.png"
         if logo_path.is_file():
             logo_lbl = QLabel()
             pix = QPixmap(str(logo_path)).scaled(
-                20, 20, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
+                18, 18, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
             )
             logo_lbl.setPixmap(pix)
             top_layout.addWidget(logo_lbl)
 
-        brand = QLabel("OBOL")
-        brand.setObjectName("BrandWordmark")
-        top_layout.addWidget(brand)
+        self.brand_label = QLabel("OBOL")
+        self.brand_label.setObjectName("BrandWordmark")
+        top_layout.addWidget(self.brand_label)
 
-        vsep = QFrame()
-        vsep.setObjectName("VerticalDivider")
-        vsep.setFixedHeight(18)
-        top_layout.addWidget(vsep)
+        self.brand_divider = QFrame()
+        self.brand_divider.setObjectName("VerticalDivider")
+        self.brand_divider.setFixedHeight(16)
+        top_layout.addWidget(self.brand_divider)
 
         self.project_combo = QComboBox()
-        self.project_combo.setMinimumWidth(210)
+        self.project_combo.setMinimumWidth(150)
         self.project_combo.setEditable(True)
         self.project_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.project_combo.lineEdit().setPlaceholderText("Search projects…")
@@ -259,6 +266,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         new_proj_menu.addAction("New Project…", self.open_new_project_wizard)
         new_proj_menu.addAction("Open Existing Project Folder…", self._register_existing_project_shortcut)
         new_proj_top_btn.setMenu(new_proj_menu)
+        self.new_proj_top_btn = new_proj_top_btn
         top_layout.addWidget(new_proj_top_btn)
 
         self.projects_mgr_btn = QPushButton("Projects")
@@ -289,19 +297,43 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.cred_btn.clicked.connect(self.open_credits_dialog)
         top_layout.addWidget(self.cred_btn)
 
-        self.refresh_btn = QPushButton("Refresh")
+        self.refresh_btn = QPushButton("")
         self.refresh_btn.setObjectName("GhostButton")
         self.refresh_btn.setIcon(get_icon("refresh", TEXT_MUTED, ICON_SM))
         self.refresh_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.refresh_btn.setFixedSize(ICON_BTN_SIZE, ICON_BTN_SIZE)
         self.refresh_btn.setToolTip("Scan disk for external file changes and reload view (F5)")
         self.refresh_btn.clicked.connect(self._action_refresh_and_reconcile)
         top_layout.addWidget(self.refresh_btn)
+
+        self.toggle_components_btn = QPushButton("")
+        self.toggle_components_btn.setObjectName("SubtleToolButton")
+        self.toggle_components_btn.setCheckable(True)
+        self.toggle_components_btn.setChecked(True)
+        self.toggle_components_btn.setIcon(get_icon("layers", TEXT_SECONDARY, ICON_SM))
+        self.toggle_components_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.toggle_components_btn.setFixedSize(ICON_BTN_SIZE, ICON_BTN_SIZE)
+        self.toggle_components_btn.setToolTip("Show / hide Components pane (Ctrl+1)")
+        self.toggle_components_btn.clicked.connect(self._on_toggle_components_clicked)
+        top_layout.addWidget(self.toggle_components_btn)
+
+        self.toggle_inspector_btn = QPushButton("")
+        self.toggle_inspector_btn.setObjectName("SubtleToolButton")
+        self.toggle_inspector_btn.setCheckable(True)
+        self.toggle_inspector_btn.setChecked(True)
+        self.toggle_inspector_btn.setIcon(get_icon("eye", TEXT_SECONDARY, ICON_SM))
+        self.toggle_inspector_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.toggle_inspector_btn.setFixedSize(ICON_BTN_SIZE, ICON_BTN_SIZE)
+        self.toggle_inspector_btn.setToolTip("Show / hide Inspector pane (Ctrl+2)")
+        self.toggle_inspector_btn.clicked.connect(self._on_toggle_inspector_clicked)
+        top_layout.addWidget(self.toggle_inspector_btn)
 
         settings_btn = QPushButton("Settings")
         settings_btn.setObjectName("GhostButton")
         settings_btn.setIcon(get_icon("settings", TEXT_MUTED, ICON_SM))
         settings_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         settings_btn.setToolTip("Configure Auto-Save, Templates, Software Profiles, Vault & DCC Integrations")
+        self.settings_btn = settings_btn
         settings_menu = QMenu(settings_btn)
 
         self.auto_save_meta_action = settings_menu.addAction("Auto-Save Inspector Metadata")
@@ -354,15 +386,16 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.central_stack.addWidget(self._build_welcome_page())
 
         self.main_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.main_splitter.setContentsMargins(10, 8, 10, 8)
-        self.main_splitter.setHandleWidth(6)
+        self.main_splitter.setContentsMargins(6, 4, 6, 4)
+        self.main_splitter.setHandleWidth(4)
 
         # Pane 1: Arbitrary-Depth Component Hierarchy Tree + Filter
         pane1 = QFrame()
         pane1.setObjectName("PanelCard")
+        self._pane1 = pane1
         p1_layout = QVBoxLayout(pane1)
-        p1_layout.setContentsMargins(10, 10, 10, 10)
-        p1_layout.setSpacing(8)
+        p1_layout.setContentsMargins(6, 6, 6, 6)
+        p1_layout.setSpacing(5)
         p1_header = QHBoxLayout()
         p1_title = QLabel("Components")
         p1_title.setObjectName("SectionHeader")
@@ -409,21 +442,21 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         pane2 = QFrame()
         pane2.setObjectName("WorkspaceCard")
         p2_outer = QVBoxLayout(pane2)
-        p2_outer.setContentsMargins(10, 8, 10, 10)
-        p2_outer.setSpacing(6)
+        p2_outer.setContentsMargins(6, 4, 6, 6)
+        p2_outer.setSpacing(4)
 
         self.workspace_stack = QStackedWidget()
         triad_page = QWidget()
         p2_layout = QVBoxLayout(triad_page)
         p2_layout.setContentsMargins(0, 0, 0, 0)
-        p2_layout.setSpacing(6)
+        p2_layout.setSpacing(4)
 
         # Component Context Header (Breadcrumb + Bound Software + Overflow Menu)
         comp_hdr = QFrame()
         comp_hdr.setObjectName("ComponentHeader")
         comp_hdr_layout = QHBoxLayout(comp_hdr)
-        comp_hdr_layout.setContentsMargins(2, 0, 2, 6)
-        comp_hdr_layout.setSpacing(8)
+        comp_hdr_layout.setContentsMargins(2, 0, 2, 3)
+        comp_hdr_layout.setSpacing(6)
 
         self.comp_breadcrumb_btn = QPushButton("Select a component")
         self.comp_breadcrumb_btn.setObjectName("BreadcrumbButton")
@@ -439,7 +472,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         comp_hdr_layout.addWidget(sw_lbl)
 
         self.insp_software_combo = QComboBox()
-        self.insp_software_combo.setMinimumWidth(145)
+        self.insp_software_combo.setMinimumWidth(115)
         self.insp_software_combo.setToolTip("Software bound to this component")
         self.insp_software_combo.currentIndexChanged.connect(self._on_component_software_changed)
         install_no_wheel_guard(self.insp_software_combo)
@@ -490,8 +523,8 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         # Tab 0: Working
         working_tab = QWidget()
         w_layout = QVBoxLayout(working_tab)
-        w_layout.setContentsMargins(0, 8, 0, 0)
-        w_layout.setSpacing(6)
+        w_layout.setContentsMargins(0, 4, 0, 0)
+        w_layout.setSpacing(4)
         w_top = QHBoxLayout()
         w_top.setSpacing(6)
         self.working_filter_edit = QLineEdit()
@@ -595,15 +628,15 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         # Tab 1: Repo Assets (Master–Detail)
         repo_tab = QWidget()
         r_layout = QVBoxLayout(repo_tab)
-        r_layout.setContentsMargins(0, 8, 0, 0)
-        r_layout.setSpacing(6)
+        r_layout.setContentsMargins(0, 4, 0, 0)
+        r_layout.setSpacing(4)
         self.r_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.r_splitter.setHandleWidth(6)
+        self.r_splitter.setHandleWidth(4)
 
         r_left = QWidget()
         rl_layout = QVBoxLayout(r_left)
         rl_layout.setContentsMargins(0, 0, 2, 0)
-        rl_layout.setSpacing(6)
+        rl_layout.setSpacing(4)
         rl_top = QHBoxLayout()
         rl_top.setSpacing(4)
         self.repo_filter_edit = QLineEdit()
@@ -652,7 +685,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         r_right = QWidget()
         rr_layout = QVBoxLayout(r_right)
         rr_layout.setContentsMargins(2, 0, 0, 0)
-        rr_layout.setSpacing(6)
+        rr_layout.setSpacing(4)
         rr_top = QHBoxLayout()
         self.repo_ver_header = QLabel("Versions in repo/")
         self.repo_ver_header.setObjectName("SectionHeader")
@@ -697,15 +730,15 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         # Tab 2: Published
         published_tab = QWidget()
         p_layout = QVBoxLayout(published_tab)
-        p_layout.setContentsMargins(0, 8, 0, 0)
-        p_layout.setSpacing(6)
+        p_layout.setContentsMargins(0, 4, 0, 0)
+        p_layout.setSpacing(4)
         self.p_splitter = QSplitter(Qt.Orientation.Horizontal)
-        self.p_splitter.setHandleWidth(6)
+        self.p_splitter.setHandleWidth(4)
 
         p_left = QWidget()
         pl_layout = QVBoxLayout(p_left)
         pl_layout.setContentsMargins(0, 0, 2, 0)
-        pl_layout.setSpacing(6)
+        pl_layout.setSpacing(4)
         pl_top = QHBoxLayout()
         pl_top.setSpacing(4)
         self.pub_filter_edit = QLineEdit()
@@ -751,7 +784,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         p_right = QWidget()
         pr_layout = QVBoxLayout(p_right)
         pr_layout.setContentsMargins(2, 0, 0, 0)
-        pr_layout.setSpacing(6)
+        pr_layout.setSpacing(4)
         pr_top = QHBoxLayout()
         self.pub_ver_header = QLabel("Releases in published/")
         self.pub_ver_header.setObjectName("SectionHeader")
@@ -808,62 +841,36 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.triad_tabs.currentChanged.connect(self._on_triad_tab_changed)
         p2_layout.addWidget(self.triad_tabs, 1)
 
+        self.workspace_stack.addWidget(triad_page)
+        self.workspace_stack.addWidget(self._build_group_overview_page())
+        p2_outer.addWidget(self.workspace_stack, 1)
+
+        # Compact, responsive 3-verb DCC Exchange Bar (visible on both Triad & Group Overview)
         self.dcc_exchange_bar = QFrame()
         self.dcc_exchange_bar.setObjectName("DccExchangeBar")
-        dcc_bar_layout = QHBoxLayout(self.dcc_exchange_bar)
-        dcc_bar_layout.setContentsMargins(10, 6, 10, 6)
-        dcc_bar_layout.setSpacing(6)
+        self._dcc_bar_layout = QBoxLayout(QBoxLayout.Direction.LeftToRight, self.dcc_exchange_bar)
+        self._dcc_bar_layout.setContentsMargins(6, 4, 6, 4)
+        self._dcc_bar_layout.setSpacing(5)
 
-        dcc_lbl = QLabel("DCC")
-        dcc_lbl.setObjectName("SectionHeader")
-        dcc_bar_layout.addWidget(dcc_lbl)
+        self._dcc_target_group = QWidget()
+        dcc_tgt_layout = QHBoxLayout(self._dcc_target_group)
+        dcc_tgt_layout.setContentsMargins(0, 0, 0, 0)
+        dcc_tgt_layout.setSpacing(4)
 
         self.dcc_target_combo = QComboBox()
         self.dcc_target_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.dcc_target_combo.setMinimumContentsLength(15)
+        self.dcc_target_combo.setMinimumContentsLength(12)
         self.dcc_target_combo.setToolTip("Choose Auto (follow live DCC) or pin a specific DCC target")
         self.dcc_target_combo.currentIndexChanged.connect(self._on_dcc_target_combo_changed)
-        dcc_bar_layout.addWidget(self.dcc_target_combo, 2)
+        dcc_tgt_layout.addWidget(self.dcc_target_combo, 2)
 
         self.dcc_mode_combo = QComboBox()
         self.dcc_mode_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.dcc_mode_combo.setMinimumContentsLength(13)
+        self.dcc_mode_combo.setMinimumContentsLength(11)
         self.dcc_mode_combo.setToolTip("Choose how media is sent into the selected DCC")
         self.dcc_mode_combo.currentIndexChanged.connect(self._on_dcc_mode_combo_changed)
-        dcc_bar_layout.addWidget(self.dcc_mode_combo, 2)
+        dcc_tgt_layout.addWidget(self.dcc_mode_combo, 2)
         install_no_wheel_guard(self.dcc_target_combo, self.dcc_mode_combo)
-
-        self.dcc_send_btn = QPushButton("Send Media")
-        self.dcc_send_btn.setIcon(get_icon("send", TEXT_SECONDARY, ICON_SM))
-        self.dcc_send_btn.setIconSize(QSize(ICON_SM, ICON_SM))
-        self.dcc_send_btn.setToolTip("Send selected Repo Assets or Published file(s) to the target DCC (Ctrl+D)")
-        self.dcc_send_btn.clicked.connect(self._action_send_selected_to_active_dcc)
-        dcc_bar_layout.addWidget(self.dcc_send_btn, 2)
-
-        self.dcc_browse_btn = QPushButton("Browse…")
-        self.dcc_browse_btn.setIcon(get_icon("search", TEXT_SECONDARY, ICON_SM))
-        self.dcc_browse_btn.setIconSize(QSize(ICON_SM, ICON_SM))
-        self.dcc_browse_btn.setToolTip(
-            "Browse every repo asset and published deliverable in the project and send to a DCC (Ctrl+Shift+D)"
-        )
-        self.dcc_browse_btn.clicked.connect(self._action_open_dcc_send_browser)
-        dcc_bar_layout.addWidget(self.dcc_browse_btn, 1)
-
-        self.dcc_media_btn = QPushButton("Media…")
-        self.dcc_media_btn.setIcon(get_icon("layers", TEXT_SECONDARY, ICON_SM))
-        self.dcc_media_btn.setIconSize(QSize(ICON_SM, ICON_SM))
-        self.dcc_media_btn.setToolTip(
-            "Inspect loaded media in the target DCC, check for updates, and version up or down (Ctrl+M)"
-        )
-        self.dcc_media_btn.clicked.connect(lambda: self._action_open_dcc_media_manager())
-        dcc_bar_layout.addWidget(self.dcc_media_btn, 1)
-
-        self.dcc_export_btn = QPushButton("Export…")
-        self.dcc_export_btn.setIcon(get_icon("dcc_pull", TEXT_SECONDARY, ICON_SM))
-        self.dcc_export_btn.setIconSize(QSize(ICON_SM, ICON_SM))
-        self.dcc_export_btn.setToolTip("Export / render & publish from the selected DCC")
-        self.dcc_export_btn.clicked.connect(self._action_export_from_active_dcc)
-        dcc_bar_layout.addWidget(self.dcc_export_btn, 1)
 
         self.dcc_refresh_btn = QPushButton()
         self.dcc_refresh_btn.setObjectName("GhostButton")
@@ -872,17 +879,54 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.dcc_refresh_btn.setFixedSize(ICON_BTN_SIZE, ICON_BTN_SIZE)
         self.dcc_refresh_btn.setToolTip("Refresh live DCC connection status")
         self.dcc_refresh_btn.clicked.connect(self._action_refresh_dcc_targets)
-        dcc_bar_layout.addWidget(self.dcc_refresh_btn)
+        dcc_tgt_layout.addWidget(self.dcc_refresh_btn)
 
-        p2_layout.addWidget(self.dcc_exchange_bar)
-        self.workspace_stack.addWidget(triad_page)
-        self.workspace_stack.addWidget(self._build_group_overview_page())
-        p2_outer.addWidget(self.workspace_stack, 1)
+        self._dcc_action_group = QWidget()
+        dcc_act_layout = QHBoxLayout(self._dcc_action_group)
+        dcc_act_layout.setContentsMargins(0, 0, 0, 0)
+        dcc_act_layout.setSpacing(4)
+
+        self.dcc_send_btn = QToolButton()
+        self.dcc_send_btn.setText("Send Media")
+        self.dcc_send_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.dcc_send_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.dcc_send_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.dcc_send_btn.setIcon(get_icon("send", TEXT_SECONDARY, ICON_SM))
+        self.dcc_send_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.dcc_send_btn.setToolTip("Send selected Repo Assets or Published file(s) to the target DCC (Ctrl+D)")
+        self.dcc_send_btn.clicked.connect(self._action_send_selected_to_active_dcc)
+        send_menu = QMenu(self.dcc_send_btn)
+        act_browse_all = send_menu.addAction("Browse All Project Media… (Ctrl+Shift+D)")
+        act_browse_all.setIcon(get_icon("search", TEXT_SECONDARY, ICON_SM))
+        act_browse_all.triggered.connect(self._action_open_dcc_send_browser)
+        self.dcc_send_btn.setMenu(send_menu)
+        dcc_act_layout.addWidget(self.dcc_send_btn, 2)
+
+        self.dcc_media_btn = QPushButton("Loaded Media…")
+        self.dcc_media_btn.setIcon(get_icon("layers", TEXT_SECONDARY, ICON_SM))
+        self.dcc_media_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.dcc_media_btn.setToolTip(
+            "Inspect loaded media in the target DCC, check for updates, and version up or down (Ctrl+M)"
+        )
+        self.dcc_media_btn.clicked.connect(lambda: self._action_open_dcc_media_manager())
+        dcc_act_layout.addWidget(self.dcc_media_btn, 1)
+
+        self.dcc_export_btn = QPushButton("Export…")
+        self.dcc_export_btn.setIcon(get_icon("dcc_pull", TEXT_SECONDARY, ICON_SM))
+        self.dcc_export_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.dcc_export_btn.setToolTip("Export / render & publish from the selected DCC")
+        self.dcc_export_btn.clicked.connect(self._action_export_from_active_dcc)
+        dcc_act_layout.addWidget(self.dcc_export_btn, 1)
+
+        self._dcc_bar_layout.addWidget(self._dcc_target_group, 4)
+        self._dcc_bar_layout.addWidget(self._dcc_action_group, 5)
+        p2_outer.addWidget(self.dcc_exchange_bar)
         self.main_splitter.addWidget(pane2)
 
         # Pane 3: Scrollable, Action-First, Context-Aware Inspector
         pane3 = QFrame()
         pane3.setObjectName("PanelCard")
+        self._pane3 = pane3
         p3_outer = QVBoxLayout(pane3)
         p3_outer.setContentsMargins(0, 0, 0, 0)
         p3_outer.setSpacing(0)
@@ -895,8 +939,8 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
 
         insp_body = QWidget()
         p3_layout = QVBoxLayout(insp_body)
-        p3_layout.setContentsMargins(12, 12, 12, 12)
-        p3_layout.setSpacing(10)
+        p3_layout.setContentsMargins(8, 8, 8, 8)
+        p3_layout.setSpacing(6)
 
         insp_hdr_row = QHBoxLayout()
         insp_hdr_row.setSpacing(6)
@@ -1056,7 +1100,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         p3_layout.addLayout(meta_hdr_row)
 
         self.meta_form = QFormLayout()
-        self.meta_form.setSpacing(6)
+        self.meta_form.setSpacing(4)
         self.insp_author_edit = QLineEdit()
         self.insp_source_edit = QLineEdit()
 
@@ -1188,7 +1232,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         p3_outer.addWidget(insp_scroll, 1)
 
         self.main_splitter.addWidget(pane3)
-        self.main_splitter.setSizes([240, 670, 310])
+        self.main_splitter.setSizes([200, 500, 250])
         self.central_stack.addWidget(self.main_splitter)
         root_layout.addWidget(self.central_stack, 1)
 
@@ -1196,8 +1240,8 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         status_bar = QFrame()
         status_bar.setObjectName("StatusBar")
         sb_layout = QHBoxLayout(status_bar)
-        sb_layout.setContentsMargins(14, 5, 14, 5)
-        sb_layout.setSpacing(10)
+        sb_layout.setContentsMargins(8, 3, 8, 3)
+        sb_layout.setSpacing(6)
 
         self.client_root_btn = QPushButton()
         self.client_root_btn.setObjectName("BreadcrumbButton")
@@ -1263,6 +1307,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
 
         self._install_shortcuts()
         self._restore_window_geometry()
+        self._apply_responsive_layout()
         self.refresh_all()
 
     def _build_welcome_page(self) -> QWidget:
@@ -1444,6 +1489,8 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             ("F5", "Refresh (rescan disk)", self._action_refresh_and_reconcile),
             ("Delete", "Delete Selected Item", self._action_delete_focused_widget),
             ("Ctrl+/", "Show Keyboard Shortcuts…", self.open_shortcuts_dialog),
+            ("Ctrl+1", "Toggle Components Pane", self._toggle_components_pane),
+            ("Ctrl+2", "Toggle Inspector Pane", self._toggle_inspector_pane),
         ]
 
     _WIDGET_SHORTCUT_HELP: list[tuple[str, str]] = [
@@ -1624,6 +1671,86 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             self.refresh_all()
             self.show_status_message(f"✓ Registered '{entry.name}'")
 
+    def showEvent(self, event: object) -> None:  # noqa: N802 (Qt override)
+        super().showEvent(event)  # type: ignore[arg-type]
+        self._apply_responsive_layout()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 (Qt override)
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
+
+    def _on_toggle_components_clicked(self, checked: bool) -> None:
+        self._user_components_override = bool(checked)
+        self._apply_responsive_layout()
+
+    def _on_toggle_inspector_clicked(self, checked: bool) -> None:
+        self._user_inspector_override = bool(checked)
+        self._apply_responsive_layout()
+
+    def _toggle_components_pane(self) -> None:
+        currently_shown = not self._pane1.isHidden()
+        self._user_components_override = not currently_shown
+        self._apply_responsive_layout()
+
+    def _toggle_inspector_pane(self) -> None:
+        currently_shown = not self._pane3.isHidden()
+        self._user_inspector_override = not currently_shown
+        self._apply_responsive_layout()
+
+    def _apply_responsive_layout(self) -> None:
+        if not hasattr(self, "_pane1") or not hasattr(self, "_pane3"):
+            return
+        w = max(0, self.width())
+        mode = "wide" if w >= 900 else ("medium" if w >= 680 else "compact")
+        if mode != self._responsive_mode:
+            self._responsive_mode = mode
+            self._user_components_override = None
+            self._user_inspector_override = None
+
+        default_comp = mode in ("wide", "medium")
+        default_insp = mode == "wide"
+        show_comp = default_comp if self._user_components_override is None else self._user_components_override
+        show_insp = default_insp if self._user_inspector_override is None else self._user_inspector_override
+
+        self._pane1.setVisible(show_comp)
+        self._pane3.setVisible(show_insp)
+
+        self.toggle_components_btn.blockSignals(True)
+        self.toggle_components_btn.setChecked(show_comp)
+        self.toggle_components_btn.blockSignals(False)
+
+        self.toggle_inspector_btn.blockSignals(True)
+        self.toggle_inspector_btn.setChecked(show_insp)
+        self.toggle_inspector_btn.blockSignals(False)
+
+        # Stack Repo Assets and Published master-detail panes vertically below 900px
+        split_orient = Qt.Orientation.Horizontal if mode == "wide" else Qt.Orientation.Vertical
+        if self.r_splitter.orientation() != split_orient:
+            self.r_splitter.setOrientation(split_orient)
+        if self.p_splitter.orientation() != split_orient:
+            self.p_splitter.setOrientation(split_orient)
+
+        # Wrap DCC bar into 2 compact rows below 760px
+        two_row_dcc = w < 760
+        if two_row_dcc != self._dcc_bar_two_row:
+            self._dcc_bar_two_row = two_row_dcc
+            self._dcc_bar_layout.setDirection(
+                QBoxLayout.Direction.TopToBottom if two_row_dcc else QBoxLayout.Direction.LeftToRight
+            )
+
+        # Compact TopBar labels below 680px so nothing clips down to 540px
+        is_compact = mode == "compact"
+        self.brand_label.setVisible(not is_compact)
+        self.brand_divider.setVisible(not is_compact)
+        self.new_proj_top_btn.setText("" if is_compact else "New Project")
+        self.new_proj_top_btn.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonIconOnly if is_compact else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.projects_mgr_btn.setText("" if is_compact else "Projects")
+        self.cred_btn.setText("" if is_compact else "Credits")
+        self.settings_btn.setText("" if is_compact else "Settings")
+        self._update_fast_drop_button()
+
     def closeEvent(self, event: object) -> None:
         if hasattr(self, "_meta_autosave_timer"):
             self._meta_autosave_timer.stop()
@@ -1635,11 +1762,13 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self._save_window_geometry()
         if hasattr(self, "inspector_preview_card"):
             self.inspector_preview_card.stop_playback()
-        if getattr(self, "_quick_look_dlg", None) is not None:
-            try:
-                self._quick_look_dlg.close()
-            except Exception:
-                pass
+        for child_dlg_attr in ("_quick_look_dlg", "_dcc_hub", "_send_browser"):
+            dlg = getattr(self, child_dlg_attr, None)
+            if dlg is not None:
+                try:
+                    dlg.close()
+                except Exception:
+                    pass
         if hasattr(self, "_dcc_poll_timer"):
             self._dcc_poll_timer.stop()
         if hasattr(self, "_status_poller"):
@@ -1692,7 +1821,11 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
 
     def _update_fast_drop_button(self) -> None:
         on = self.hub.config.fast_drop
-        self.fast_drop_btn.setText("Fast Drop: ON" if on else "Fast Drop: OFF")
+        is_compact = getattr(self, "_responsive_mode", "") == "compact"
+        if is_compact:
+            self.fast_drop_btn.setText("Fast" if on else "")
+        else:
+            self.fast_drop_btn.setText("Fast Drop: ON" if on else "Fast Drop: OFF")
         self.fast_drop_btn.setIcon(get_icon("bolt", WARNING_TEXT if on else TEXT_FAINT))
         self.fast_drop_btn.setObjectName("FastDropActive" if on else "GhostButton")
         _repolish(self.fast_drop_btn)
