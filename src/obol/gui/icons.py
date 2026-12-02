@@ -314,6 +314,7 @@ _SVG_SHAPES: dict[str, str] = {
         '<polyline points="7 23 3 19 7 15"></polyline>'
         '<path d="M21 13v2a4 4 0 0 1-4 4H3"></path>'
     ),
+    "activity": '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>',
 }
 
 COMPONENT_ICON_CATALOG: list[tuple[str, str]] = [

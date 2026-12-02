@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 from obol.core.hub import ObolHub
 from obol.core.models import ComponentSnapshot, VaultStatus
 from obol.core.preview import resolve_custom_thumbnail
+from obol.core.search import CratePullResult, SearchHit, SearchHitKind
 from obol.core.storage import (
     Reconciler,
     discover_project_components,
@@ -81,7 +82,9 @@ from obol.gui.dialogs import (
 )
 from obol.gui.drop_widgets import DropTreeWidget, install_tab_hover_switch
 from obol.gui.icons import get_icon, resolve_component_icon
+from obol.gui.command_palette import CommandPaletteDialog
 from obol.gui.integrations_dialog import IntegrationsManagerDialog
+from obol.gui.project_overview import ProjectOverviewWidget
 from obol.gui.metadata_widgets import CustomMetadataEditor
 from obol.gui.preview_widgets import InspectorPreviewCard
 from obol.gui.software_icons import get_software_icon
@@ -168,6 +171,8 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.thumbnail_service.previewReady.connect(self._on_inline_thumbnail_ready)
         self._inline_thumb_targets: dict[str, list[tuple[QTreeWidget, QTreeWidgetItem, int]]] = {}
         self._quick_look_dlg: Optional[Any] = None
+        self._command_palette_dlg: Optional[Any] = None
+        self._palette_action_callbacks: dict[str, Callable[[], Any]] = {}
 
         self.active_project_name: str = initial_project or self.hub.config.last_active_project
         self.active_project_root: Optional[Path] = None
@@ -288,6 +293,22 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.fast_drop_btn.clicked.connect(self._toggle_fast_drop)
         self._update_fast_drop_button()
         top_layout.addWidget(self.fast_drop_btn)
+
+        self.overview_btn = QPushButton("Overview")
+        self.overview_btn.setObjectName("GhostButton")
+        self.overview_btn.setIcon(get_icon("activity", TEXT_MUTED, ICON_SM))
+        self.overview_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.overview_btn.setToolTip("Project Overview: Health, Activity & Storage (Ctrl+0)")
+        self.overview_btn.clicked.connect(lambda: self.open_project_overview())
+        top_layout.addWidget(self.overview_btn)
+
+        self.palette_btn = QPushButton("Search")
+        self.palette_btn.setObjectName("GhostButton")
+        self.palette_btn.setIcon(get_icon("search", TEXT_MUTED, ICON_SM))
+        self.palette_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.palette_btn.setToolTip("Command Palette & Cross-Project Search (Ctrl+K)")
+        self.palette_btn.clicked.connect(self.open_command_palette)
+        top_layout.addWidget(self.palette_btn)
 
         self.cred_btn = QPushButton("Credits")
         self.cred_btn.setObjectName("GhostButton")
@@ -411,6 +432,15 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         p1_header.addWidget(add_comp_btn)
         p1_layout.addLayout(p1_header)
 
+        self.project_overview_nav_btn = QPushButton("Project Overview")
+        self.project_overview_nav_btn.setObjectName("SubtleToolButton")
+        self.project_overview_nav_btn.setCheckable(True)
+        self.project_overview_nav_btn.setIcon(get_icon("activity", TEXT_SECONDARY, ICON_SM))
+        self.project_overview_nav_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.project_overview_nav_btn.setToolTip("View Project Health, Activity Timeline & Storage Analyzer (Ctrl+0)")
+        self.project_overview_nav_btn.clicked.connect(lambda: self.open_project_overview())
+        p1_layout.addWidget(self.project_overview_nav_btn)
+
         self.comp_filter_edit = QLineEdit()
         self.comp_filter_edit.setObjectName("FilterInput")
         self.comp_filter_edit.setPlaceholderText("Filter components…")
@@ -430,6 +460,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.component_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.component_tree.customContextMenuRequested.connect(self._ctx_component_tree)
         self.component_tree.currentItemChanged.connect(self._on_component_tree_selected)
+        self.component_tree.itemClicked.connect(self._on_component_tree_item_clicked)
         self.component_tree.itemExpanded.connect(self._on_component_group_toggled)
         self.component_tree.dropRejected.connect(self._on_component_tree_drop_rejected)
         self.component_tree.itemCollapsed.connect(self._on_component_group_toggled)
@@ -653,6 +684,14 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         new_asset_btn.setIconSize(QSize(ICON_SM, ICON_SM))
         new_asset_btn.setToolTip("Create an empty named Repo Asset slot before dropping files into it")
         new_asset_btn.clicked.connect(self._action_new_repo_asset)
+        self.repo_crate_btn = QPushButton("Crate…")
+        self.repo_crate_btn.setObjectName("SubtleToolButton")
+        self.repo_crate_btn.setIcon(get_icon("cube", TEXT_SECONDARY, ICON_SM))
+        self.repo_crate_btn.setIconSize(QSize(ICON_SM, ICON_SM))
+        self.repo_crate_btn.setToolTip(
+            "Pull an asset from another project into repo/ with provenance preserved (Ctrl+Shift+K)"
+        )
+        self.repo_crate_btn.clicked.connect(self.open_asset_crate)
         ing_new_btn = QPushButton("Ingest…")
         ing_new_btn.setObjectName("PrimaryButton")
         ing_new_btn.setIcon(get_icon("ingest", TEXT_WHITE, ICON_SM))
@@ -660,6 +699,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         ing_new_btn.setToolTip("Ingest file(s) into repo/ with provenance & credits (Ctrl+I)")
         ing_new_btn.clicked.connect(self._action_ingest_repo_file)
         rl_top.addWidget(new_asset_btn)
+        rl_top.addWidget(self.repo_crate_btn)
         rl_top.addWidget(ing_new_btn)
         rl_layout.addLayout(rl_top)
 
@@ -843,6 +883,12 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
 
         self.workspace_stack.addWidget(triad_page)
         self.workspace_stack.addWidget(self._build_group_overview_page())
+        self.project_overview_widget = ProjectOverviewWidget(self)
+        self.project_overview_widget.openComponentRequested.connect(self._jump_to_component_from_overview)
+        self.project_overview_widget.openTargetRequested.connect(self._jump_to_target_from_overview)
+        self.project_overview_widget.openCreditsRequested.connect(self.open_credits_dialog)
+        self.project_overview_widget.addComponentRequested.connect(lambda: self._prompt_add_component())
+        self.workspace_stack.addWidget(self.project_overview_widget)
         p2_outer.addWidget(self.workspace_stack, 1)
 
         # Compact, responsive 3-verb DCC Exchange Bar (visible on both Triad & Group Overview)
@@ -1486,11 +1532,14 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             ("Ctrl+Shift+C", "Copy Metadata", self._action_copy_metadata),
             ("Ctrl+Shift+V", "Paste Metadata", lambda: self._action_paste_metadata(merge=False)),
             ("Ctrl+F", "Focus Active Search Filter", self._focus_active_filter),
+            ("Ctrl+K", "Command Palette & Cross-Project Search…", self.open_command_palette),
+            ("Ctrl+Shift+K", "Cross-Project Asset Crate…", self.open_asset_crate),
             ("F5", "Refresh (rescan disk)", self._action_refresh_and_reconcile),
             ("Delete", "Delete Selected Item", self._action_delete_focused_widget),
             ("Ctrl+/", "Show Keyboard Shortcuts…", self.open_shortcuts_dialog),
             ("Ctrl+1", "Toggle Components Pane", self._toggle_components_pane),
             ("Ctrl+2", "Toggle Inspector Pane", self._toggle_inspector_pane),
+            ("Ctrl+0", "Project Overview (Health, Activity & Storage)", lambda: self.open_project_overview()),
         ]
 
     _WIDGET_SHORTCUT_HELP: list[tuple[str, str]] = [
@@ -1747,6 +1796,8 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             Qt.ToolButtonStyle.ToolButtonIconOnly if is_compact else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
         )
         self.projects_mgr_btn.setText("" if is_compact else "Projects")
+        self.overview_btn.setText("" if is_compact else "Overview")
+        self.palette_btn.setText("" if is_compact else "Search")
         self.cred_btn.setText("" if is_compact else "Credits")
         self.settings_btn.setText("" if is_compact else "Settings")
         self._update_fast_drop_button()
@@ -1762,7 +1813,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self._save_window_geometry()
         if hasattr(self, "inspector_preview_card"):
             self.inspector_preview_card.stop_playback()
-        for child_dlg_attr in ("_quick_look_dlg", "_dcc_hub", "_send_browser"):
+        for child_dlg_attr in ("_quick_look_dlg", "_dcc_hub", "_send_browser", "_command_palette_dlg"):
             dlg = getattr(self, child_dlg_attr, None)
             if dlg is not None:
                 try:
@@ -1927,7 +1978,10 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
                 Reconciler.reconcile_project(proot)
 
         def _done(_res: object) -> None:
+            was_overview = self.workspace_stack.currentIndex() == 2
             self.refresh_all()
+            if was_overview and self.active_project_root is not None:
+                self.open_project_overview()
             self.show_status_message("✓ Synced & refreshed from disk")
 
         run_with_busy_state(
@@ -2012,10 +2066,14 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
         self.component_tree.clear()
         self._selected_group_prefix = ""
         self.workspace_stack.setCurrentIndex(0)
+        self.project_overview_nav_btn.setChecked(False)
         if not self.active_project_name:
             self.active_project_root = None
             self.archived_banner.hide()
             self.cred_btn.setEnabled(False)
+            self.overview_btn.setEnabled(False)
+            self.project_overview_nav_btn.setEnabled(False)
+            self.project_overview_nav_btn.setText("Project Overview")
             self.central_stack.setCurrentIndex(0)
             self._clear_component_triad()
             return
@@ -2025,6 +2083,9 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             self.active_project_root = None
             self.archived_banner.hide()
             self.cred_btn.setEnabled(False)
+            self.overview_btn.setEnabled(False)
+            self.project_overview_nav_btn.setEnabled(False)
+            self.project_overview_nav_btn.setText("Project Overview")
             self.central_stack.setCurrentIndex(0)
             self._clear_component_triad()
             return
@@ -2036,6 +2097,9 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             )
 
         self.cred_btn.setEnabled(True)
+        self.overview_btn.setEnabled(True)
+        self.project_overview_nav_btn.setEnabled(True)
+        self.project_overview_nav_btn.setText(f"{entry.name} — Overview")
         self.central_stack.setCurrentIndex(1)
         self.active_project_root = Path(entry.local_path)
         if self.hub.get_vault_status() == VaultStatus.ONLINE and not (self.active_project_root / ".obol").is_dir():
@@ -2126,6 +2190,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             self.component_tree.setCurrentItem(first_item)
         else:
             self._clear_component_triad()
+            self.open_project_overview()
 
     def _on_component_tree_drop_rejected(self, reason: str) -> None:
         if reason == "filtered":
@@ -2488,6 +2553,10 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
                 it.setData(Qt.ItemDataRole.UserRole, comp)
                 self.group_children_list.addItem(it)
 
+    def _on_component_tree_item_clicked(self, item: Optional[QTreeWidgetItem], _col: int) -> None:
+        if self.workspace_stack.currentIndex() == 2 and item is not None:
+            self._on_component_tree_selected(item, None)
+
     def _on_component_tree_selected(self, current: Optional[QTreeWidgetItem], prev: Optional[QTreeWidgetItem]) -> None:
         if current is None or self.active_project_root is None:
             return
@@ -2497,6 +2566,7 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             self.component_tree.setCurrentItem(prev)
             self.component_tree.blockSignals(False)
             return
+        self.project_overview_nav_btn.setChecked(False)
         kind = current.data(0, Qt.ItemDataRole.UserRole + 1)
         if kind == "group":
             self._selected_group_prefix = str(current.data(0, Qt.ItemDataRole.UserRole) or "")
@@ -3052,6 +3122,267 @@ class ObolMainWindow(InspectorMixin, TriadActionsMixin, DccMixin, ContextMenusMi
             busy="Building credits report…",
             error_title="Credits Report Failed",
         )
+
+    # ---------------- Project Overview (Health, Activity & Storage) ----------------
+
+    def open_project_overview(self, initial_tab: Optional[int] = None) -> None:
+        """Switches the center workspace to Project Overview and refreshes the project scan."""
+        if not self.active_project_root:
+            self.project_overview_nav_btn.setChecked(False)
+            return
+        self.central_stack.setCurrentIndex(1)
+        self.workspace_stack.setCurrentIndex(2)
+        self.project_overview_nav_btn.setChecked(True)
+        if initial_tab is not None and 0 <= initial_tab < self.project_overview_widget.tabs.count():
+            self.project_overview_widget.tabs.setCurrentIndex(initial_tab)
+        self.project_overview_widget.load_project(self.active_project_root, self.active_project_name)
+
+    def _jump_to_component_from_overview(self, component_path: str) -> None:
+        if not component_path:
+            return
+        self._jump_to_target_from_overview(component_path, "", "", 0)
+
+    def _jump_to_target_from_overview(
+        self,
+        component_path: str,
+        triad_type: str,
+        asset_path: str,
+        version: int,
+    ) -> None:
+        if not self.active_project_root:
+            return
+        kind_map = {
+            "working": SearchHitKind.WORKING,
+            "repo": SearchHitKind.REPO_ASSET,
+            "published": SearchHitKind.PUBLISHED,
+        }
+        kind = kind_map.get(triad_type, SearchHitKind.COMPONENT)
+        hit = SearchHit(
+            kind=kind,
+            title=component_path,
+            subtitle="",
+            badge="",
+            project_name=self.active_project_name,
+            project_root=self.active_project_root,
+            component_path=component_path,
+            triad_type=triad_type,
+            asset_path=asset_path,
+            version=version,
+        )
+        self.navigate_to_search_hit(hit)
+        self.workspace_stack.setCurrentIndex(0)
+        self.project_overview_nav_btn.setChecked(False)
+
+    # ---------------- Command Palette & Cross-Project Asset Crate ----------------
+
+    def _build_palette_actions(self) -> tuple[list[SearchHit], dict[str, Callable[[], Any]]]:
+        hits: list[SearchHit] = []
+        callbacks: dict[str, Callable[[], Any]] = {}
+
+        for idx, (keys, desc, cb) in enumerate(self._shortcut_table()):
+            if keys == "Ctrl+K":
+                continue
+            aid = f"shortcut:{idx}:{keys}"
+            callbacks[aid] = cb
+            hits.append(
+                SearchHit(
+                    kind=SearchHitKind.ACTION,
+                    title=desc.rstrip("…"),
+                    subtitle=f"Shortcut ({keys})",
+                    badge="Action",
+                    action_id=aid,
+                    shortcut=keys,
+                )
+            )
+
+        extra_actions: list[tuple[str, str, str, Callable[[], Any]]] = [
+            ("menu:overview_health", "Project Overview: Health & Readiness", "Inspect component publish readiness & license issues", lambda: self.open_project_overview(initial_tab=0)),
+            ("menu:overview_activity", "Project Overview: Activity Timeline", "Browse chronological activity across all components", lambda: self.open_project_overview(initial_tab=1)),
+            ("menu:overview_storage", "Project Overview: Storage Analyzer", "Inspect disk usage per triad & largest version folders", lambda: self.open_project_overview(initial_tab=2)),
+            ("menu:credits", "Credits Report & License Audit", "Open project attribution report", self.open_credits_dialog),
+            ("menu:templates", "3-Tier Templates Manager", "Manage project & task templates", lambda: self.open_template_manager_dialog(initial_tab=0)),
+            ("menu:seeds", "Software Seed Templates", "Manage scoped seed versions", lambda: self.open_template_manager_dialog(initial_tab=2)),
+            ("menu:software", "Software Profiles", "Configure executables & version-up rules", self.open_software_settings_dialog),
+            ("menu:integrations", "DCC Integrations Manager", "Install/diagnose REAPER, Resolve & FilmCraft bridges", lambda: self.open_integrations_manager_dialog("")),
+            ("menu:fast_drop", "Toggle Fast Drop Mode", "Auto-ingest/publish dropped files without prompts", self._toggle_fast_drop),
+            ("menu:open_proj", "Open Active Project Folder", "Reveal current project root in OS Explorer", lambda: self.active_project_root and open_folder_in_os(self.active_project_root)),
+            ("menu:open_comp", "Open Active Component Folder", "Reveal active component in OS Explorer", self._open_active_component_folder),
+        ]
+        for aid, title, subtitle, cb in extra_actions:
+            callbacks[aid] = cb
+            hits.append(
+                SearchHit(
+                    kind=SearchHitKind.ACTION,
+                    title=title,
+                    subtitle=subtitle,
+                    badge="Action",
+                    action_id=aid,
+                )
+            )
+        return hits, callbacks
+
+    def _open_palette_dialog(self, *, initial_preset: str, initial_scope: str) -> None:
+        actions, callbacks = self._build_palette_actions()
+        self._palette_action_callbacks = callbacks
+        if self._command_palette_dlg is None or not qt_is_valid(self._command_palette_dlg):
+            self._command_palette_dlg = CommandPaletteDialog(
+                self,
+                self.hub,
+                self.workspace,
+                active_project=self.active_project_name,
+                active_project_root=self.active_project_root,
+                active_component=self.active_component_path,
+                actions=actions,
+                thumbnail_service=self.thumbnail_service,
+                initial_preset=initial_preset,
+                initial_scope=initial_scope,
+                on_navigate=self.navigate_to_search_hit,
+                on_asset_pulled=self._on_crate_asset_pulled,
+            )
+        else:
+            self._command_palette_dlg.refresh_context(
+                active_project=self.active_project_name,
+                active_project_root=self.active_project_root,
+                active_component=self.active_component_path,
+                actions=actions,
+                initial_preset=initial_preset,
+                initial_scope=initial_scope,
+            )
+        self._command_palette_dlg.show()
+        self._command_palette_dlg.raise_()
+        self._command_palette_dlg.activateWindow()
+
+    def open_command_palette(self) -> None:
+        """Opens the Ctrl+K Command Palette & Cross-Project Search dialog."""
+        self._open_palette_dialog(initial_preset="all", initial_scope="all")
+
+    def open_asset_crate(self) -> None:
+        """Opens the Cross-Project Asset Crate (repo assets from other projects by default)."""
+        local_count = sum(
+            1
+            for entry in self.hub.list_projects(include_archived=False)
+            if entry.local_path and (Path(entry.local_path) / ".obol").is_dir()
+        )
+        scope = "other" if local_count > 1 else "all"
+        self._open_palette_dialog(initial_preset="repo", initial_scope=scope)
+
+    def _on_crate_asset_pulled(self, result: CratePullResult) -> None:
+        if (
+            self.active_project_root == result.target_project_root
+            and self.active_component_path == result.target_component_path
+        ):
+            self._refresh_component_triad()
+        self.show_status_message(
+            f"✓ Pulled '{result.asset.asset_path}' v{result.bundle.version:03d} from {result.source_project_name}"
+        )
+
+    @staticmethod
+    def _find_tree_item_by_role(
+        tree: QTreeWidget,
+        role_val: Any,
+        *,
+        kind_tag: str = "",
+    ) -> Optional[QTreeWidgetItem]:
+        def _visit(it: QTreeWidgetItem) -> Optional[QTreeWidgetItem]:
+            matches_val = it.data(0, Qt.ItemDataRole.UserRole) == role_val
+            matches_kind = not kind_tag or it.data(0, Qt.ItemDataRole.UserRole + 1) == kind_tag
+            if matches_val and matches_kind:
+                return it
+            for idx in range(it.childCount()):
+                res = _visit(it.child(idx))
+                if res is not None:
+                    return res
+            return None
+
+        for i in range(tree.topLevelItemCount()):
+            res = _visit(tree.topLevelItem(i))
+            if res is not None:
+                return res
+        return None
+
+    def navigate_to_search_hit(self, hit: SearchHit) -> bool:
+        """Executes an action hit or jumps across projects/components/tabs to select the target item."""
+        if hit.kind == SearchHitKind.ACTION:
+            cb = self._palette_action_callbacks.get(hit.action_id)
+            if cb is not None:
+                cb()
+            return True
+
+        if hit.project_name and hit.project_name != self.active_project_name:
+            self._flush_pending_metadata_if_autosave()
+            if not self._confirm_discard_or_save_dirty_metadata():
+                return False
+            self.active_project_name = hit.project_name
+            self.active_component_path = ""
+            if not hit.is_archived_project:
+                self.hub.set_last_active_project(hit.project_name)
+            combo_idx = self.project_combo.findText(hit.project_name)
+            if combo_idx >= 0:
+                self.project_combo.blockSignals(True)
+                self.project_combo.setCurrentIndex(combo_idx)
+                self.project_combo.blockSignals(False)
+                self._load_active_project()
+            else:
+                self.refresh_all()
+
+        if hit.kind == SearchHitKind.PROJECT:
+            return True
+
+        if hit.component_path:
+            if self.comp_filter_edit.text():
+                self.comp_filter_edit.clear()
+            found_comp = self._find_component_tree_item(hit.component_path)
+            if found_comp is not None:
+                self.component_tree.setCurrentItem(found_comp)
+            self.workspace_stack.setCurrentIndex(0)
+            self.project_overview_nav_btn.setChecked(False)
+
+        if hit.kind == SearchHitKind.WORKING:
+            self.triad_tabs.setCurrentIndex(0)
+            if hit.version > 0:
+                for i in range(self.working_list.topLevelItemCount()):
+                    it = self.working_list.topLevelItem(i)
+                    if it is not None and it.data(0, Qt.ItemDataRole.UserRole) == hit.version:
+                        self.working_list.setCurrentItem(it)
+                        break
+        elif hit.kind == SearchHitKind.REPO_ASSET:
+            self.triad_tabs.setCurrentIndex(1)
+            if self.repo_filter_edit.text():
+                self.repo_filter_edit.clear()
+            asset_item = self._find_tree_item_by_role(
+                self.repo_asset_tree, hit.asset_path, kind_tag="repo_asset"
+            )
+            if asset_item is not None:
+                self.repo_asset_tree.setCurrentItem(asset_item)
+                if hit.version > 0:
+                    for i in range(self.repo_version_list.topLevelItemCount()):
+                        it = self.repo_version_list.topLevelItem(i)
+                        if it is not None and it.data(0, Qt.ItemDataRole.UserRole) == hit.version:
+                            self.repo_version_list.setCurrentItem(it)
+                            break
+        elif hit.kind == SearchHitKind.PUBLISHED:
+            self.triad_tabs.setCurrentIndex(2)
+            if self.pub_filter_edit.text():
+                self.pub_filter_edit.clear()
+            target_deliv = hit.asset_path or "__legacy__"
+            deliv_item = self._find_tree_item_by_role(
+                self.published_deliverable_tree, target_deliv, kind_tag="deliverable"
+            )
+            if deliv_item is not None:
+                self.published_deliverable_tree.setCurrentItem(deliv_item)
+                if hit.version > 0:
+                    for i in range(self.published_version_tree.topLevelItemCount()):
+                        it = self.published_version_tree.topLevelItem(i)
+                        data = it.data(0, Qt.ItemDataRole.UserRole) if it is not None else None
+                        if (
+                            isinstance(data, tuple)
+                            and len(data) >= 3
+                            and data[0] == "version"
+                            and data[2] == hit.version
+                        ):
+                            self.published_version_tree.setCurrentItem(it)
+                            break
+        return True
 
 
 def install_gui_excepthook(hub_dir: Optional[Path] = None) -> None:
